@@ -7,25 +7,7 @@ if (typeof G === 'undefined') {
     importScripts("/js/polyfill.js", "/js/function.js", "/js/templates.js", "/js/init.js", "/js/popup-utils.js", "/lib/m3u8-parser.min.js", "/js/hls-topology.js", "/js/video-float.background.js", "/js/offscreen.background.js");
 }
 
-// Service Worker 5分钟后会强制终止扩展
-// https://bugs.chromium.org/p/chromium/issues/detail?id=1271154
-// https://stackoverflow.com/questions/66618136/persistent-service-worker-in-chrome-extension/70003493#70003493
-chrome.webNavigation.onBeforeNavigate.addListener(function () { return; });
-chrome.webNavigation.onHistoryStateUpdated.addListener(function () { return; });
-chrome.runtime.onConnect.addListener(function (Port) {
-    if (chrome.runtime.lastError || Port.name !== "HeartBeat") return;
-    Port.postMessage("HeartBeat");
-    Port.onMessage.addListener(function (message, Port) { return; });
-    const interval = setInterval(function () {
-        clearInterval(interval);
-        Port.disconnect();
-    }, 250000);
-    Port.onDisconnect.addListener(function () {
-        interval && clearInterval(interval);
-        if (chrome.runtime.lastError) { return; }
-    });
-});
-setInterval(chrome.runtime.getPlatformInfo, 25 * 1000);
+// MV3 事件驱动架构：依赖 chrome.storage.session 分标签持久化与 Offscreen 任务保活，移除空转保活定时器与全框架常驻 Port
 
 // UMP 解码 (YouTube) 的后台部分 代码内开关 G.umpSupport 在 js/init.js firefox 不启用
 if (G.umpSupport && !G.isFirefox) {
@@ -33,9 +15,7 @@ if (G.umpSupport && !G.isFirefox) {
 }
 
 // 全局变量
-let debounce = undefined;
-let debounceCount = 0;
-let debounceTime = 0;
+const tabSaveTimers = new Map();
 const reFilename = /filename="?([^"]+)"?/;
 
 G.deepSearchTemporarilyClose = null; // 深度搜索临时变量
@@ -54,47 +34,92 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
         return;
     }
     if (alarm.name === "save") {
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        persistAllMediaData();
         return;
     }
 });
 
-// onBeforeRequest 浏览器发送请求之前使用正则匹配发送请求的URL
-// chrome.webRequest.onBeforeRequest.addListener(
-//     function (data) {
-//         try { findMedia(data, true); } catch (e) { console.log(e); }
-//     }, { urls: ["<all_urls>"] }, ["requestBody"]
-// );
-// 保存requestHeaders
+const REQUEST_HEADER_TTL_MS = 60 * 1000;
+const REQUEST_HEADER_MAX_ENTRIES = 2048;
+const WEB_REQUEST_FILTER = {
+    urls: ["<all_urls>"],
+    types: ["main_frame", "sub_frame", "xmlhttprequest", "media", "object", "other", "image", "script"]
+};
+
+function shouldSkipNonMediaRequestType(data) {
+    if (data.type === "image" || data.type === "script") {
+        return !G.hasImageOrScriptCaptureRule;
+    }
+    return false;
+}
+
+function storeRequestHeadersLru(requestId, headers) {
+    const now = Date.now();
+    G.requestHeaders.delete(requestId);
+    G.requestHeaders.set(requestId, { headers, ts: now });
+
+    let checks = 0;
+    for (const [k, entry] of G.requestHeaders) {
+        if (G.requestHeaders.size <= REQUEST_HEADER_MAX_ENTRIES && (now - entry.ts) <= REQUEST_HEADER_TTL_MS) {
+            break;
+        }
+        G.requestHeaders.delete(k);
+        if (++checks >= 16 && G.requestHeaders.size <= REQUEST_HEADER_MAX_ENTRIES) {
+            break;
+        }
+    }
+}
+
+function takeStoredRequestHeaders(requestId, removeAfterRead = true) {
+    const entry = G.requestHeaders.get(requestId);
+    if (!entry) { return undefined; }
+    if (removeAfterRead) {
+        G.requestHeaders.delete(requestId);
+    }
+    return Array.isArray(entry) ? entry : entry.headers;
+}
+
+// 保存requestHeaders (过滤静态样式/字体/ping，并对 script/image 按规则惰性跳过 + LRU 淘汰)
 chrome.webRequest.onSendHeaders.addListener(
     function (data) {
         if (G && G.initSyncComplete && !G.enable) { return; }
+        if (shouldSkipNonMediaRequestType(data)) { return; }
         if (data.requestHeaders) {
-            G.requestHeaders.set(data.requestId, data.requestHeaders);
+            storeRequestHeadersLru(data.requestId, data.requestHeaders);
             data.allRequestHeaders = data.requestHeaders;
         }
         try { findMedia(data, true); } catch (e) { console.log(e); }
-    }, { urls: ["<all_urls>"] }, ['requestHeaders',
+    }, WEB_REQUEST_FILTER, ['requestHeaders',
         chrome.webRequest.OnBeforeSendHeadersOptions.EXTRA_HEADERS].filter(Boolean)
+);
+// 重定向时保留最新请求头时间戳，避免旧条目悬空
+chrome.webRequest.onBeforeRedirect.addListener(
+    function (data) {
+        const entry = G.requestHeaders.get(data.requestId);
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+            entry.ts = Date.now();
+        }
+    }, WEB_REQUEST_FILTER
 );
 // onResponseStarted 浏览器接收到第一个字节触发，保证有更多信息判断资源类型
 chrome.webRequest.onResponseStarted.addListener(
     function (data) {
+        if (shouldSkipNonMediaRequestType(data)) {
+            G.requestHeaders.delete(data.requestId);
+            return;
+        }
         try {
-            data.allRequestHeaders = G.requestHeaders.get(data.requestId);
-            if (data.allRequestHeaders) {
-                G.requestHeaders.delete(data.requestId);
-            }
+            data.allRequestHeaders = takeStoredRequestHeaders(data.requestId, true);
             findMedia(data);
         } catch (e) { console.log(e, data); }
-    }, { urls: ["<all_urls>"] }, ["responseHeaders"]
+    }, WEB_REQUEST_FILTER, ["responseHeaders"]
 );
 // 删除失败的requestHeadersData
 chrome.webRequest.onErrorOccurred.addListener(
     function (data) {
         G.requestHeaders.delete(data.requestId);
         G.blackList.delete(data.requestId);
-    }, { urls: ["<all_urls>"] }
+    }, WEB_REQUEST_FILTER
 );
 
 function findMedia(data, isRegex = false, filter = false, timer = false) {
@@ -225,11 +250,11 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
     cacheData[data.tabId] ??= [];
     cacheData[G.tabId] ??= [];
 
-    // 缓存数据大于9999条 清空缓存 避免内存占用过多
+    // 缓存数据大于 maxLength 条 清空该标签缓存 避免内存占用过多
     if (cacheData[data.tabId].length > G.maxLength) {
         cacheData[data.tabId] = [];
         G.urlMap.delete(data.tabId);
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        removeTabMediaData(data.tabId);
         return;
     }
 
@@ -339,39 +364,32 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
             hlsTopologyInspectItem(info);
         }
 
-        // 通知视频浮窗更新
+        // 通知视频浮窗更新并立即刷新角标，按标签独立 250ms 防抖落盘至 session 存储
         videoFloatNotify(info.tabId);
-
-        // 当前标签媒体数量大于100 开启防抖 等待5秒储存 或 积累10个资源储存一次。
-        if (cacheData[info.tabId].length >= 100 && debounceCount <= 10) {
-            debounceCount++;
-            clearTimeout(debounce);
-            debounce = setTimeout(function () { save(info.tabId); }, 5000);
-            return;
-        }
-        // 时间间隔小于500毫秒 等待2秒储存
-        if (Date.now() - debounceTime <= 500) {
-            clearTimeout(debounce);
-            debounceTime = Date.now();
-            debounce = setTimeout(function () { save(info.tabId); }, 2000);
-            return;
-        }
-        save(info.tabId);
+        SetIcon({ number: cacheData[info.tabId].length, tabId: info.tabId });
+        scheduleTabSave(info.tabId);
     });
 }
-// cacheData数据 储存到 chrome.storage.local
+function scheduleTabSave(tabId) {
+    if (tabSaveTimers.has(tabId)) { return; }
+    const timerId = setTimeout(function () {
+        tabSaveTimers.delete(tabId);
+        save(tabId);
+    }, 200);
+    tabSaveTimers.set(tabId, timerId);
+}
+// cacheData 按标签独立持久化到 chrome.storage.session (MediaData_<tabId>)，消除 >99 条截断丢失与全量序列化开销
 function save(tabId) {
-    clearTimeout(debounce);
-    debounceTime = Date.now();
-    debounceCount = 0;
+    const pending = tabSaveTimers.get(tabId);
+    if (pending) {
+        clearTimeout(pending);
+        tabSaveTimers.delete(tabId);
+    }
     if (cacheData[tabId]) {
-        // 单个标签数据超过99条 不再保存到storage
-        if (cacheData[tabId]?.length <= 99) {
-            (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData }, function () {
-                chrome.runtime.lastError && console.log(chrome.runtime.lastError);
-            });
-        }
+        persistTabMediaData(tabId);
         SetIcon({ number: cacheData[tabId].length, tabId: tabId });
+    } else if (tabId !== undefined) {
+        removeTabMediaData(tabId);
     }
 }
 
@@ -389,7 +407,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
 
     // 从缓存中保存数据到本地
     if (Message.Message == "pushData") {
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        persistAllMediaData();
         sendResponse("ok");
         return true;
     }
@@ -541,21 +559,25 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         // 当前标签
         if (Message.type) {
             delete cacheData[Message.tabId];
+            G.urlMap.delete(Message.tabId);
             typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(Message.tabId);
-            (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+            removeTabMediaData(Message.tabId);
             clearRedundant();
             videoFloatNotify(Message.tabId);
             sendResponse("OK");
             return true;
         }
         // 其他标签
+        const removedTabs = [];
         for (let item in cacheData) {
             if (item == Message.tabId) { continue; }
             delete cacheData[item];
+            G.urlMap.delete(Number(item));
+            removedTabs.push(item);
             typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(Number(item));
             videoFloatNotify(Number(item));
         }
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        removeTabMediaData(removedTabs);
         clearRedundant();
         sendResponse("OK");
         return true;
@@ -698,14 +720,10 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
     if (changeInfo.status && changeInfo.status == "loading" && G.autoClearMode == 2) {
         G.urlMap.delete(tabId);
         typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(tabId);
-        chrome.alarms.get("save", function (alarm) {
-            if (!alarm) {
-                delete cacheData[tabId];
-                SetIcon({ tabId: tabId });
-                videoFloatNotify(tabId);
-                chrome.alarms.create("save", { when: Date.now() + 1000 });
-            }
-        });
+        delete cacheData[tabId];
+        removeTabMediaData(tabId);
+        SetIcon({ tabId: tabId });
+        videoFloatNotify(tabId);
     }
     // 检查当前标签是否在屏蔽列表中
     if (changeInfo.url && tabId > 0) {
@@ -760,7 +778,7 @@ chrome.webNavigation.onCommitted.addListener(function (details) {
         delete cacheData[details.tabId];
         G.urlMap.delete(details.tabId);
         typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(details.tabId);
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        removeTabMediaData(details.tabId);
         SetIcon({ tabId: details.tabId });
     }
 
@@ -831,8 +849,9 @@ const runCommands = (command, data) => {
         chrome.tabs.create({ url: "m3u8.html" });
     } else if (command == "clear") {
         delete cacheData[G.tabId];
+        G.urlMap.delete(G.tabId);
         typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(G.tabId);
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        removeTabMediaData(G.tabId);
         clearRedundant();
         SetIcon({ tabId: G.tabId });
         videoFloatNotify(G.tabId);
@@ -1106,15 +1125,17 @@ function SetIcon(obj) {
     }
 }
 
-// 模拟手机端
+// 模拟手机端 (隔离在 [100_001 .. 199_000] 规则命名空间，绝不与预览/下载规则冲突且规避 Chrome 31-bit tabId 溢出)
 function mobileUserAgent(tabId, change = false) {
+    const ruleId = getMobileUaRuleId(tabId);
     if (change) {
         G.featMobileTabId.add(tabId);
         (chrome.storage.session ?? chrome.storage.local).set({ featMobileTabId: Array.from(G.featMobileTabId) });
         chrome.declarativeNetRequest.updateSessionRules({
-            removeRuleIds: [tabId],
+            removeRuleIds: [ruleId],
             addRules: [{
-                "id": tabId,
+                "id": ruleId,
+                "priority": 20,
                 "action": {
                     "type": "modifyHeaders",
                     "requestHeaders": [{
@@ -1133,7 +1154,7 @@ function mobileUserAgent(tabId, change = false) {
     }
     G.featMobileTabId.delete(tabId) && (chrome.storage.session ?? chrome.storage.local).set({ featMobileTabId: Array.from(G.featMobileTabId) });
     chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [tabId]
+        removeRuleIds: [ruleId]
     });
 }
 
@@ -1151,15 +1172,15 @@ function clearRedundant() {
         const allTabId = new Set(tabs.map(tab => tab.id));
 
         if (!cacheData.init) {
-            // 清理 缓存数据
-            let cacheDataFlag = false;
+            // 清理已关闭标签的缓存数据及对应的 MediaData_<tabId> 存储键
+            const staleTabIds = [];
             for (let key in cacheData) {
                 if (!allTabId.has(Number(key))) {
-                    cacheDataFlag = true;
+                    staleTabIds.push(key);
                     delete cacheData[key];
                 }
             }
-            cacheDataFlag && (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+            staleTabIds.length && removeTabMediaData(staleTabIds);
         }
 
         // 清理
@@ -1181,23 +1202,28 @@ function clearRedundant() {
 
         if (!G.initLocalComplete) { return; }
 
-        // 清理 declarativeNetRequest 模拟手机
+        // 清理 declarativeNetRequest 失效标签规则 (仅清理 100_000..299_999 模拟手机/预览规则及已关闭下载标签规则，不动 300_000..799_999 Offscreen 活动规则)
         chrome.declarativeNetRequest.getSessionRules(function (rules) {
             let mobileFlag = false;
+            const toRemove = [];
             for (let item of rules) {
-                if (item.condition.tabIds) {
-                    // 如果tabIds列表都不存在 则删除该条规则
-                    if (!item.condition.tabIds.some(id => allTabId.has(id))) {
-                        mobileFlag = true;
-                        item.condition.tabIds.forEach(id => G.featMobileTabId.delete(id));
-                        chrome.declarativeNetRequest.updateSessionRules({
-                            removeRuleIds: [item.id]
-                        });
-                    }
-                } else if (item.id == 1) {
-                    // 清理预览视频增加的请求头
-                    chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [1] });
+                if (item.id >= 300000 && item.id < DNR_DOWNLOADER_BASE) {
+                    continue;
                 }
+                if (item.condition.tabIds) {
+                    if (!item.condition.tabIds.some(id => id === -1 || allTabId.has(id))) {
+                        if (item.id >= DNR_MOBILE_UA_BASE && item.id < DNR_PREVIEW_BASE) {
+                            mobileFlag = true;
+                            item.condition.tabIds.forEach(id => G.featMobileTabId.delete(id));
+                        }
+                        toRemove.push(item.id);
+                    }
+                } else if (item.id === DNR_PREVIEW_POPUP_ID || item.id === 1) {
+                    toRemove.push(item.id);
+                }
+            }
+            if (toRemove.length) {
+                chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: toRemove });
             }
             mobileFlag && (chrome.storage.session ?? chrome.storage.local).set({ featMobileTabId: Array.from(G.featMobileTabId) });
         });
@@ -1214,8 +1240,14 @@ function clearRedundant() {
         G.blockUrlSet = new Set([...G.blockUrlSet].filter(x => allTabId.has(x)));
         G.damnUrlSet = new Set([...G.damnUrlSet].filter(x => allTabId.has(x)));
 
-        if (G.requestHeaders.size >= 10240) {
-            G.requestHeaders.clear();
+        const now = Date.now();
+        for (const [reqId, entry] of G.requestHeaders) {
+            const ts = (entry && typeof entry === "object" && !Array.isArray(entry)) ? entry.ts : 0;
+            if ((now - ts) > REQUEST_HEADER_TTL_MS || G.requestHeaders.size > REQUEST_HEADER_MAX_ENTRIES) {
+                G.requestHeaders.delete(reqId);
+            } else {
+                break;
+            }
         }
     });
 }

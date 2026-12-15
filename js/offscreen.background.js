@@ -112,6 +112,18 @@ async function syncOffscreenTaskDnrRule(task) {
         offscreenRuleSeq = (offscreenRuleSeq + 1) % OFFSCREEN_RULE_SPAN;
         task.ruleId = OFFSCREEN_RULE_BASE + offscreenRuleSeq + 1;
     }
+    const hostList = Array.from(task.hosts);
+    const allValidRegistrableDomains = hostList.length > 0 && hostList.every(h =>
+        h.includes(".") && !/^(\d+\.){3}\d+$/.test(h) && !h.includes(":")
+    );
+    const condition = {
+        initiatorDomains: [chrome.runtime.id],
+        tabIds: [-1],
+        resourceTypes: ["xmlhttprequest", "media", "other"]
+    };
+    if (allValidRegistrableDomains) {
+        condition.requestDomains = hostList;
+    }
     const rule = {
         id: task.ruleId,
         priority: 100,
@@ -119,12 +131,7 @@ async function syncOffscreenTaskDnrRule(task) {
             type: "modifyHeaders",
             requestHeaders: task.headerEntries
         },
-        condition: {
-            initiatorDomains: [chrome.runtime.id],
-            tabIds: [-1],
-            requestDomains: Array.from(task.hosts),
-            resourceTypes: ["xmlhttprequest", "media", "other"]
-        }
+        condition
     };
     try {
         await chrome.declarativeNetRequest.updateSessionRules({

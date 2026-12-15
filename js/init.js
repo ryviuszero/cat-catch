@@ -243,17 +243,137 @@ const reFilterFileName = /[<>:"|?*~]/g; // 过滤文件名包含的非法字符
 const reJSONparse = /([{,]\s*)([\w-]+)(\s*:)/g; // JSON.parse 解析不带引号的key
 
 // Init
+const MEDIA_DATA_PREFIX = "MediaData_";
+const SESSION_RING_MAX = 500;
+G.hasImageOrScriptCaptureRule = false;
+
+function getSessionStore() {
+    return chrome.storage.session ?? chrome.storage.local;
+}
+
+function refreshCaptureRuleFlags() {
+    let customActive = false;
+    if (Array.isArray(G.Regex) && G.Regex.some(r => r && r.state)) {
+        customActive = true;
+    }
+    if (!customActive && G.Type instanceof Map) {
+        for (const [t, cfg] of G.Type.entries()) {
+            if (cfg && cfg.state && (t.startsWith("image/") || t.includes("javascript") || t.includes("script"))) {
+                customActive = true;
+                break;
+            }
+        }
+    }
+    if (!customActive && G.Ext instanceof Map) {
+        const imgScriptExts = ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "bmp", "ico", "js", "mjs"];
+        for (const ext of imgScriptExts) {
+            if (G.Ext.get(ext)?.state) {
+                customActive = true;
+                break;
+            }
+        }
+    }
+    G.hasImageOrScriptCaptureRule = customActive;
+}
+
+function rebuildUrlMapFromCache() {
+    if (!(G.urlMap instanceof Map)) {
+        G.urlMap = new Map();
+    }
+    G.urlMap.clear();
+    if (!cacheData || cacheData.init) { return; }
+    for (const [tabKey, list] of Object.entries(cacheData)) {
+        const tid = Number(tabKey);
+        if (!Number.isInteger(tid) || !Array.isArray(list)) { continue; }
+        const set = new Set();
+        for (const item of list) {
+            if (item && item.url) {
+                set.add(item.url);
+            }
+        }
+        if (set.size > 0) {
+            G.urlMap.set(tid, set);
+        }
+    }
+}
+
+function sanitizeItemForSession(item) {
+    if (!item || typeof item !== "object") { return item; }
+    if (typeof item._m3u8Content === "string" && item._m3u8Content.length > 32768) {
+        const copy = { ...item };
+        delete copy._m3u8Content;
+        return copy;
+    }
+    return item;
+}
+
+function persistTabMediaData(tabId) {
+    const store = getSessionStore();
+    const key = MEDIA_DATA_PREFIX + tabId;
+    const list = cacheData[tabId];
+    if (!Array.isArray(list) || list.length === 0) {
+        store.remove(key, function () { void chrome.runtime.lastError; });
+        return;
+    }
+    const slice = list.slice(-SESSION_RING_MAX).map(sanitizeItemForSession);
+    store.set({ [key]: slice }, function () {
+        chrome.runtime.lastError && console.log(chrome.runtime.lastError);
+    });
+}
+
+function removeTabMediaData(tabIds) {
+    const ids = Array.isArray(tabIds) ? tabIds : [tabIds];
+    const keys = ids.map(id => MEDIA_DATA_PREFIX + id);
+    if (!keys.length) { return; }
+    getSessionStore().remove(keys, function () { void chrome.runtime.lastError; });
+}
+
+function persistAllMediaData() {
+    const store = getSessionStore();
+    const payload = {};
+    for (const [tabKey, list] of Object.entries(cacheData)) {
+        if (tabKey === "init" || !Array.isArray(list) || list.length === 0) { continue; }
+        payload[MEDIA_DATA_PREFIX + tabKey] = list.slice(-SESSION_RING_MAX).map(sanitizeItemForSession);
+    }
+    if (Object.keys(payload).length > 0) {
+        store.set(payload, function () { void chrome.runtime.lastError; });
+    }
+}
+
 InitOptions();
 
 // 初始变量
 function InitOptions() {
-    // 断开重新连接后 立刻把local里MediaData数据交给cacheData
-    (chrome.storage.session ?? chrome.storage.local).get({ MediaData: {} }, function (items) {
-        if (items.MediaData.init) {
-            cacheData = {};
-            return;
+    // 一次性原子读取 session/local 中的分标签 MediaData_<tabId>、兼容旧版 MediaData 以及本地状态变量，并重建 G.urlMap 查重索引
+    getSessionStore().get(null, function (allStored) {
+        const stored = allStored || {};
+        const hydrated = {};
+        if (stored.MediaData && typeof stored.MediaData === "object" && !stored.MediaData.init) {
+            for (const [k, v] of Object.entries(stored.MediaData)) {
+                if (Array.isArray(v)) {
+                    hydrated[k] = v;
+                }
+            }
         }
-        cacheData = items.MediaData;
+        for (const [key, val] of Object.entries(stored)) {
+            if (key.startsWith(MEDIA_DATA_PREFIX) && Array.isArray(val)) {
+                const tabKey = key.slice(MEDIA_DATA_PREFIX.length);
+                if (tabKey) {
+                    hydrated[tabKey] = val;
+                }
+            }
+        }
+        cacheData = hydrated;
+        rebuildUrlMapFromCache();
+
+        const localItems = {};
+        for (const [k, defVal] of Object.entries(G.LocalVar)) {
+            localItems[k] = stored[k] !== undefined ? stored[k] : defVal;
+        }
+        localItems.featMobileTabId = new Set(localItems.featMobileTabId);
+        localItems.featAutoDownTabId = new Set(localItems.featAutoDownTabId);
+        G = { ...localItems, ...G };
+        G.initLocalComplete = true;
     });
     // 读取sync配置数据 交给全局变量G
     chrome.storage.sync.get(G.OptionLists, function (items) {
@@ -334,23 +454,27 @@ function InitOptions() {
         });
 
         chrome.action.setIcon({ path: G.enable ? "/img/icon.png" : "/img/icon-disable.png" });
+        refreshCaptureRuleFlags();
         G.initSyncComplete = true;
-    });
-    // 读取local配置数据 交给全局变量G
-    (chrome.storage.session ?? chrome.storage.local).get(G.LocalVar, function (items) {
-        items.featMobileTabId = new Set(items.featMobileTabId);
-        items.featAutoDownTabId = new Set(items.featAutoDownTabId);
-        G = { ...items, ...G };
-        G.initLocalComplete = true;
     });
 }
 // 监听变化，新值给全局变量
 chrome.storage.onChanged.addListener(function (changes, namespace) {
     if (changes.MediaData) {
-        if (changes.MediaData.newValue?.init) { cacheData = {}; }
+        if (changes.MediaData.newValue?.init) {
+            cacheData = {};
+            rebuildUrlMapFromCache();
+        }
         return;
     }
+    let ruleFlagsDirty = false;
     for (let [key, { oldValue, newValue }] of Object.entries(changes)) {
+        if (key.startsWith(MEDIA_DATA_PREFIX)) {
+            continue;
+        }
+        if (key === "Ext" || key === "Type" || key === "Regex") {
+            ruleFlagsDirty = true;
+        }
         newValue ??= G.OptionLists[key];
         if (key == "Ext") {
             G.Ext = new Map(newValue.map(item => {
@@ -401,6 +525,9 @@ chrome.storage.onChanged.addListener(function (changes, namespace) {
             continue;
         }
         G[key] = newValue;
+    }
+    if (ruleFlagsDirty) {
+        refreshCaptureRuleFlags();
     }
 });
 

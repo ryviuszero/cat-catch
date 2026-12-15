@@ -28,7 +28,7 @@ Eliminate host-page CPU overhead and false-positive AES key noise while hardenin
 
 ## Status
 
-planned
+active
 
 ## Dependencies
 

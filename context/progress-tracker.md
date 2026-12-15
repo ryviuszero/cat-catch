@@ -2,11 +2,11 @@
 
 ## Current phase and goal
 
-Implementation — Executing Unit 04 (per-tab `MediaData_${tabId}` session storage persistence, `G.urlMap` dedup hydration, partitioned DNR session rule IDs, filtered `onSendHeaders` with LRU pruning, and removal of idle `HeartBeat` ports).
+Implementation — Executing Unit 05 (lazy `<2 KB` `video-float` bootstrap, `SubtleCrypto` precision AES key capture & module-safe Worker hook in `catch-script/search.js`, non-destructive `sandbox` iframe handling in `catch-script/catch.js`, and full HTML escaping + batched `500+` item rendering in `js/popup.js`).
 
 ## Active unit
 
-[Unit 04: Service Worker Storage, DNR Rule Isolation, and Header Filtering](specs/04-sw-storage-and-dnr-hardening.md)
+[Unit 05: Lazy Video Float & Precision WebCrypto Key Capture](specs/05-lightweight-injection-and-webcrypto-key-hook.md)
 
 <!-- When work starts, replace None with a link to the governing brief for that task. -->
 [Spec index: planned, in progress, and completed](specs/00-build-plan.md)
@@ -28,4 +28,4 @@ Proceed to [Unit 02: Offscreen Background One-Click MP4 Save](specs/02-offscreen
 
 ## Last meaningful outcome
 
-Completed [Unit 03](specs/03-hls-topology-and-thumbnails.md): added `js/hls-topology.js` + `<video>` cover capture + quality selector + `#EXTINF` zero-traffic duration badges + `<20s` short-clip drawer in `popup.html` and `video-float.js` (`tests/cases/hls-topology-and-thumbnails.js` 7/7 PASS, `multi-video.js` 8/8 PASS).
+Completed [Unit 04](specs/04-sw-storage-and-dnr-hardening.md): implemented `MediaData_<tabId>` per-tab session storage (`500` ring), `G.urlMap` cold-start rebuild, 4-namespace DNR rule isolation, static `webRequest` filtering + LRU pruning, and `HeartBeat` port removal (`tests/cases/sw-storage-and-dnr.js` 7/7 PASS, `service-worker.js` 6/6 PASS).

@@ -84,19 +84,36 @@ function escapeHtml(text) {
     return String(text ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 }
 
+// declarativeNetRequest 会话规则隔离命名空间 (对大整数 tabId 取模归一，防止 Chrome 31-bit tabId 溢出或跨区间冲突)
+const DNR_MOBILE_UA_BASE = 100000;
+const DNR_PREVIEW_BASE = 200000;
+const DNR_PREVIEW_POPUP_ID = 200000;
+const DNR_TAB_BUCKET_SPAN = 99000;
+const DNR_DOWNLOADER_BASE = 800000;
+const DNR_DOWNLOADER_SPAN = 500000;
+
+function getMobileUaRuleId(tabId) {
+    return DNR_MOBILE_UA_BASE + (Math.abs(Number(tabId) || 0) % DNR_TAB_BUCKET_SPAN) + 1;
+}
+
+function getPreviewRuleId(tabId) {
+    if (!tabId || tabId <= 0) { return DNR_PREVIEW_POPUP_ID; }
+    return DNR_PREVIEW_BASE + (Math.abs(Number(tabId) || 0) % DNR_TAB_BUCKET_SPAN) + 1;
+}
+
 /**
- * 修改请求头
+ * 修改请求头 (内联预览 / 解析器标签页专用 [200_000 .. 299_000] 命名空间)
  * @param {Object} data 请求头数据
  * @param {Function} callback 
  */
 function setRequestHeaders(data = {}, callback = undefined) {
-    chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [1] });
     chrome.tabs.getCurrent(function (tabs) {
-        const rules = { removeRuleIds: [tabs ? tabs.id : 1] };
+        const ruleId = tabs ? getPreviewRuleId(tabs.id) : DNR_PREVIEW_POPUP_ID;
+        const rules = { removeRuleIds: [ruleId] };
         if (Object.keys(data).length) {
             rules.addRules = [{
-                "id": tabs ? tabs.id : 1,
-                "priority": tabs ? tabs.id : 1,
+                "id": ruleId,
+                "priority": 50,
                 "action": {
                     "type": "modifyHeaders",
                     "requestHeaders": Object.keys(data).map(key => ({ header: key, operation: "set", value: data[key] }))
@@ -126,7 +143,7 @@ function setRequestHeaders(data = {}, callback = undefined) {
 }
 
 /**
- * 指定标签页修改 urlFilter请求头
+ * 指定标签页修改 urlFilter请求头 (下载器专用 800_000+ 命名空间)
  * @param {Object} data 需要修改请求头的对象数组
  * @param {*} callBack 回调函数
  * @param {*} tabId 需要修改的tabId
@@ -140,23 +157,29 @@ function setHeaders(data, callBack, tabId = -1) {
         data = [data];
     }
     for (let item of data) {
-        if (!item.requestHeaders) { continue; }
+        if (!item.requestHeaders && !item.cookie) { continue; }
+        const ruleId = getRuleId(item.requestId);
+        const headerList = item.requestHeaders
+            ? Object.keys(item.requestHeaders).filter(k => item.requestHeaders[k] !== undefined).map(key => ({ header: key, operation: "set", value: item.requestHeaders[key] }))
+            : [];
+        if (item.cookie) {
+            headerList.push({ header: "Cookie", operation: "set", value: item.cookie });
+        }
+        if (!headerList.length) { continue; }
         const rule = {
-            "id": getRuleId(item.requestId),
+            "id": ruleId,
+            "priority": 80,
             "action": {
                 "type": "modifyHeaders",
-                "requestHeaders": Object.keys(item.requestHeaders).map(key => ({ header: key, operation: "set", value: item.requestHeaders[key] }))
+                "requestHeaders": headerList
             },
             "condition": {
                 "resourceTypes": ["xmlhttprequest", "media", "image"],
                 "tabIds": [tabId],
                 "urlFilter": item.url
             }
-        }
-        if (item.cookie) {
-            rule.action.requestHeaders.push({ header: "Cookie", operation: "set", value: item.cookie });
-        }
-        rules.removeRuleIds.push(getRuleId(item.requestId));
+        };
+        rules.removeRuleIds.push(ruleId);
         rules.addRules.push(rule);
     }
     // 规则设置失败也要继续 否则后面的下载不会开始
@@ -171,19 +194,16 @@ function setHeaders(data, callBack, tabId = -1) {
     }
 }
 /**
- * 资源的 requestId 对应的规则编号
- * 规则编号必须是 32 位以内的正整数 requestId 不一定是 (深度搜索等加入的资源用的是 13 位的时间戳 还有带后缀的)
+ * 资源的 requestId 对应的下载器隔离规则编号 [800_001 .. 1_300_000]
  * @param {String} requestId
  * @returns {Number}
  */
 function getRuleId(requestId) {
-    const id = Number(requestId);
-    if (Number.isInteger(id) && id >= 1 && id <= 2147483647) { return id; }
     let hash = 0;
-    for (const char of String(requestId)) {
-        hash = (hash * 31 + char.charCodeAt(0)) % 2147483647;
+    for (const char of String(requestId ?? "0")) {
+        hash = (hash * 31 + char.charCodeAt(0)) % DNR_DOWNLOADER_SPAN;
     }
-    return hash + 1;
+    return DNR_DOWNLOADER_BASE + Math.abs(hash) + 1;
 }
 
 /**
