@@ -2,11 +2,11 @@
 
 ## Current phase and goal
 
-Implementation — Executing Unit 03 (Master/Media M3U8 topology folding, `#EXTINF` zero-traffic duration badges, `<20s` short-clip drawer, and DOM `<video>` cover thumbnails in `popup.html` and `video-float.js`).
+Implementation — Executing Unit 04 (per-tab `MediaData_${tabId}` session storage persistence, `G.urlMap` dedup hydration, partitioned DNR session rule IDs, filtered `onSendHeaders` with LRU pruning, and removal of idle `HeartBeat` ports).
 
 ## Active unit
 
-[Unit 03: M3U8 Topology Folding, Duration Denoising, and Video Thumbnails](specs/03-hls-topology-and-thumbnails.md)
+[Unit 04: Service Worker Storage, DNR Rule Isolation, and Header Filtering](specs/04-sw-storage-and-dnr-hardening.md)
 
 <!-- When work starts, replace None with a link to the governing brief for that task. -->
 [Spec index: planned, in progress, and completed](specs/00-build-plan.md)
@@ -28,4 +28,4 @@ Proceed to [Unit 02: Offscreen Background One-Click MP4 Save](specs/02-offscreen
 
 ## Last meaningful outcome
 
-Completed [Unit 02](specs/02-offscreen-one-click-save.md): built singleton `chrome.offscreen` media worker (`offscreen.html` + `js/offscreen.js` + `js/offscreen.background.js`) with Master M3U8 highest-quality auto-selection, split audio pairing, isolated DNR header rules, and live progress/cancel in `popup.html` & `video-float.js` (`tests/cases/offscreen-one-click.js` 9/9 PASS).
+Completed [Unit 03](specs/03-hls-topology-and-thumbnails.md): added `js/hls-topology.js` + `<video>` cover capture + quality selector + `#EXTINF` zero-traffic duration badges + `<20s` short-clip drawer in `popup.html` and `video-float.js` (`tests/cases/hls-topology-and-thumbnails.js` 7/7 PASS, `multi-video.js` 8/8 PASS).

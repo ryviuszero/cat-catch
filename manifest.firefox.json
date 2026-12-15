@@ -6,6 +6,8 @@
       "js/templates.js",
       "js/init.js",
       "js/popup-utils.js",
+      "lib/m3u8-parser.min.js",
+      "js/hls-topology.js",
       "js/video-float.background.js",
       "js/background.js"
     ]

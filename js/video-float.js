@@ -191,6 +191,25 @@
             font-size: 11px; font-weight: bold; font-variant-numeric: tabular-nums;
             color: var(--text2-color); background: rgb(26 115 232 / 12%); white-space: nowrap;
         }
+        .media-thumb {
+            flex: none; width: 42px; height: 24px; margin-right: 5px; border-radius: 3px;
+            object-fit: cover; background: #0f172a; border: 1px solid rgb(128 128 128 / 25%);
+        }
+        .quality-select {
+            flex: none; height: 19px; max-width: 108px; margin-right: 4px; padding: 0 2px; border-radius: 3px;
+            font-size: 11px; font-weight: bold; color: var(--text2-color);
+            background: var(--background-color); border: var(--button-border); cursor: pointer;
+        }
+        .duration-badge {
+            flex: none; margin-right: 4px; padding: 1px 4px; border-radius: 3px;
+            font-size: 11px; font-weight: bold; font-variant-numeric: tabular-nums;
+            color: var(--size-color); background: rgb(128 128 128 / 14%); white-space: nowrap;
+        }
+        .duration-badge.live { color: #fff; background: #dc2626; }
+        .short-clips-drawer { margin-top: 3px; padding: 2px 4px; border-radius: 4px; border: 1px dashed var(--border-color); }
+        .folded-suburls { margin: 4px 0; padding: 3px 5px; border-radius: 3px; background: var(--background-color-two); font-size: 11px; }
+        .folded-suburl-item { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
+        .folded-suburl-item a { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .name { flex: auto; min-width: 0; margin-right: 3px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--text-color); }
         .bold { font-weight: bold; }
         .size { flex: none; font-weight: bold; color: var(--size-color); white-space: nowrap; }
@@ -604,7 +623,17 @@
             render(float);
             reposition();
         });
-        float.list.append(float.ownBox, float.details);
+        // 短视频 / 贴片广告折叠抽屉放在 float.details 之后，保持第一个 summary 始终是 "本页其他资源"
+        float.shortDetails = h("details", "short-clips-drawer");
+        float.shortSummary = h("summary");
+        float.shortBox = h("div");
+        float.shortDetails.append(float.shortSummary, float.shortBox);
+        float.shortDetails.addEventListener("toggle", function () {
+            float.signature = "";
+            render(float);
+            reposition();
+        });
+        float.list.append(float.ownBox, float.details, float.shortDetails);
         float.note = h("div", "note");
 
         // 底部按钮 和 popup 一致 对勾选的资源生效
@@ -623,11 +652,11 @@
         float.content.append(float.media.el, float.list, float.note, down);
         float.el.append(float.head, float.content);
 
-        // 浮窗内的操作不传给页面 不抢走页面的焦点 (输入框 滑块 详情里的文字和预览除外)
+        // 浮窗内的操作不传给页面 不抢走页面的焦点 (输入框 下拉框 滑块 详情里的文字和预览除外)
         for (const type of ["click", "dblclick", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "contextmenu", "wheel", "keydown", "keyup", "keypress", "input", "change"]) {
             float.el.addEventListener(type, function (event) {
                 event.stopPropagation();
-                if (type == "mousedown" && !event.target.closest(".url, input, textarea")) {
+                if (type == "mousedown" && !event.target.closest(".url, input, textarea, select")) {
                     event.preventDefault();
                 }
             }, { passive: type != "mousedown" });
@@ -922,19 +951,48 @@
         });
         heading.appendChild(row.checkbox);
 
+        row.thumb = h("img", "media-thumb");
+        row.thumb.style.display = "none";
+        row.thumb.draggable = false;
+        heading.appendChild(row.thumb);
+
         item.isRegex && heading.appendChild(img("regex", "regex", i18n("regexTitle")));
         const name = h("span", item.parsing || item.isRegex ? "name bold" : "name", item.name);
         name.title = item.name;
         heading.appendChild(name);
         row.heading = heading;
+
+        row.qualitySelect = h("select", "quality-select");
+        row.qualitySelect.style.display = "none";
+        row.qualitySelect.tabIndex = -1;
+        row.qualitySelect.addEventListener("click", function (ev) { ev.stopPropagation(); });
+        row.qualitySelect.addEventListener("mousedown", function (ev) { ev.stopPropagation(); });
+        row.qualitySelect.addEventListener("change", function (ev) {
+            ev.stopPropagation();
+            row.item._selectedVariantUrl = row.qualitySelect.value;
+            const variants = row.item.hlsInfo?.variants || [];
+            const hit = variants.find(v => v.url === row.qualitySelect.value);
+            if (hit) {
+                row.item._selectedAudioUrl = hit.audioUrl || null;
+                const dur = row.item.hlsInfo?.duration || row.item.duration || 0;
+                if (hit.bandwidth > 0 && dur > 0 && row.size) {
+                    row.size.textContent = byteToSize(Math.round((hit.bandwidth / 8) * dur));
+                }
+            }
+        });
+        heading.appendChild(row.qualitySelect);
+
+        row.durationBadge = h("span", "duration-badge");
+        row.durationBadge.style.display = "none";
+        heading.appendChild(row.durationBadge);
+
         row.progressBadge = h("span", "offscreen-status");
         row.progressBadge.style.display = "none";
         heading.appendChild(row.progressBadge);
         const size = sizeText(item);
-        if (size || item.capture) {
-            row.size = h("span", "size", size);
-            heading.appendChild(row.size);
-        }
+        row.size = h("span", "size", size);
+        row.size.style.display = (size || item.capture) ? "" : "none";
+        heading.appendChild(row.size);
 
         const add = function (parent, icon, title, onClick) {
             const el = img(icon, "icon " + icon, title);
@@ -1016,7 +1074,9 @@
             row.link.href = row.item.url;
             row.link.target = "_blank";
             row.link.rel = "noreferrer noopener";
-            row.detail.append(row.info, more, row.qrcode, row.link);
+            row.subBox = h("div");
+            renderRowSubPlaylists(row);
+            row.detail.append(row.info, more, row.qrcode, row.link, row.subBox);
             if (item.picture) {
                 row.image = h("img", "screenshots");
                 row.image.style.display = "none";
@@ -1101,9 +1161,85 @@
             }
         }
     }
+    function renderRowSubPlaylists(row) {
+        if (!row.subBox) { return; }
+        row.subBox.replaceChildren();
+        const subs = row.item.hlsInfo?.subPlaylists || [];
+        if (!subs.length) { return; }
+        const det = h("details", "folded-suburls");
+        const sum = h("summary", "", `${i18n("subPlaylists")} (${subs.length})`);
+        det.appendChild(sum);
+        for (const sub of subs) {
+            const line = h("div", "folded-suburl-item");
+            const lbl = h("b", "", `[${sub.label}]`);
+            const link = h("a", "", sub.url);
+            link.href = sub.url;
+            link.target = "_blank";
+            link.rel = "noreferrer noopener";
+            const cp = img("copy", "icon copy", i18n("copy"));
+            cp.addEventListener("click", function (ev) {
+                ev.stopPropagation();
+                copyText(sub.url);
+            });
+            line.append(lbl, link, cp);
+            det.appendChild(line);
+        }
+        row.subBox.appendChild(det);
+    }
     function refreshRow(row) {
         applyRowOffscreenState(row);
         const item = row.item;
+        if (row.thumb) {
+            if (item.thumbnail) {
+                if (row.thumb.src !== item.thumbnail) { row.thumb.src = item.thumbnail; }
+                row.thumb.style.display = "";
+            } else {
+                row.thumb.style.display = "none";
+            }
+        }
+        if (row.qualitySelect) {
+            const variants = item.hlsInfo?.isMaster && Array.isArray(item.hlsInfo.variants) ? item.hlsInfo.variants : [];
+            if (variants.length > 0) {
+                const sig = variants.map(v => v.url).join("|");
+                if (row.qualitySelect.dataset.sig !== sig) {
+                    row.qualitySelect.dataset.sig = sig;
+                    row.qualitySelect.replaceChildren();
+                    for (const v of variants) {
+                        const opt = h("option", "", v.label);
+                        opt.value = v.url;
+                        row.qualitySelect.appendChild(opt);
+                    }
+                    const initUrl = item._selectedVariantUrl || item.hlsInfo.selectedVariantUrl || variants[0].url;
+                    row.qualitySelect.value = initUrl;
+                }
+                item._selectedVariantUrl = row.qualitySelect.value || variants[0].url;
+                const picked = variants.find(v => v.url === item._selectedVariantUrl) || variants[0];
+                item._selectedAudioUrl = picked.audioUrl || null;
+                row.qualitySelect.style.display = "";
+            } else {
+                row.qualitySelect.style.display = "none";
+            }
+        }
+        if (row.durationBadge) {
+            const dur = Number(item.hlsInfo?.duration || item.duration) || 0;
+            if (item.hlsInfo?.isLive) {
+                row.durationBadge.textContent = i18n("liveBadge");
+                row.durationBadge.classList.add("live");
+                row.durationBadge.style.display = "";
+            } else if (dur > 0) {
+                row.durationBadge.textContent = secToTime(Math.round(dur));
+                row.durationBadge.classList.remove("live");
+                row.durationBadge.style.display = "";
+            } else {
+                row.durationBadge.style.display = "none";
+            }
+        }
+        if (row.size && !item.capture) {
+            const sz = sizeText(item);
+            row.size.textContent = sz;
+            row.size.style.display = sz ? "" : "none";
+        }
+        renderRowSubPlaylists(row);
         if (!item.capture) { return; }
         if (row.size) {
             row.size.textContent = sizeText(item);
@@ -1240,27 +1376,51 @@
      * 本页其他资源默认折叠 展开后才渲染 默认不勾选
      */
     function render(float) {
-        const own = float.own;
+        const rawOwn = float.own;
         const other = float.other;
-        float.count.textContent = own.length;
+        const hasPrimaryOwn = rawOwn.some(it => it.hlsInfo?.isMaster || it.hlsInfo?.isLive || (Number(it.duration) >= 20) || (it.parsing != "m3u8" && (it.size || 0) >= 2 * 1024 * 1024));
+        const own = [];
+        const shortOwn = [];
+        for (const it of rawOwn) {
+            const isShort = hasPrimaryOwn && it.parsing == "m3u8" && !it.hlsInfo?.isMaster && !it.hlsInfo?.isLive &&
+                (it.duration > 0 && it.duration < 20) && !it.isActiveVideo;
+            if (isShort) {
+                shortOwn.push(it);
+            } else {
+                own.push(it);
+            }
+        }
+
+        float.count.textContent = own.length || rawOwn.length;
         float.summary.textContent = `${i18n("videoFloatOther")} (${other.length})`;
         float.details.style.display = other.length ? "" : "none";
+        float.shortSummary.textContent = `${i18n("shortClipsDrawer")} (${shortOwn.length})`;
+        float.shortDetails.style.display = shortOwn.length ? "" : "none";
         if (!float.open) { return; }
         syncMedia(float);
 
         const shownOwn = limit(own, MAX_ROWS);
         const shownOther = float.details.open ? limit(other, MAX_ROWS) : [];
-        // 页面内解码得到的轨道 key 不变但内容会变 把地址也算进去
-        const sign = item => item.capture ? item.key + "\t" + item.url : item.key;
-        const signature = shownOwn.map(sign).join("\n") + "\n\n" + shownOther.map(sign).join("\n") + "\n\n" + own.length + "/" + other.length;
+        const shownShort = float.shortDetails.open ? limit(shortOwn, MAX_ROWS) : [];
+        // 页面内解码得到的轨道或 HLS 拓扑聚合更新后内容会变 把元信息签名也算进去
+        const sign = item => [
+            item.key,
+            item.capture ? item.url : "",
+            item.thumbnail ? "T" : "",
+            item.duration || 0,
+            item.hlsInfo?.variants?.length || 0,
+            item.hlsInfo?.isLive ? "L" : ""
+        ].join("\t");
+        const signature = shownOwn.map(sign).join("\n") + "\n\n" + shownOther.map(sign).join("\n") + "\n\n" + shownShort.map(sign).join("\n") + "\n\n" + own.length + "/" + other.length + "/" + shortOwn.length;
         if (signature == float.signature) { return; }
         float.signature = signature;
         float.shownOwn = shownOwn;
-        float.shownOther = shownOther;
+        float.shownOther = [...shownOther, ...shownShort];
 
         const used = new Set();
         renderGroup(float, float.ownBox, shownOwn, true, used);
         renderGroup(float, float.otherBox, shownOther, false, used);
+        renderGroup(float, float.shortBox, shownShort, false, used);
         for (const [key, row] of [...float.rows]) {
             if (!used.has(key)) {
                 destroyRow(row);

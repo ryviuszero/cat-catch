@@ -4,7 +4,7 @@
  * firefox 在 manifest 文件中已经加载以下脚本，如果已经加载 G 变量存在，不再加载。
  */
 if (typeof G === 'undefined') {
-    importScripts("/js/polyfill.js", "/js/function.js", "/js/templates.js", "/js/init.js", "/js/popup-utils.js", "/js/video-float.background.js", "/js/offscreen.background.js");
+    importScripts("/js/polyfill.js", "/js/function.js", "/js/templates.js", "/js/init.js", "/js/popup-utils.js", "/lib/m3u8-parser.min.js", "/js/hls-topology.js", "/js/video-float.background.js", "/js/offscreen.background.js");
 }
 
 // Service Worker 5分钟后会强制终止扩展
@@ -334,6 +334,11 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
         cacheData[info.tabId] ??= [];
         cacheData[info.tabId].push(info);
 
+        // 异步解析 M3U8 拓扑结构：自动折叠 Master/子清晰度/独立音轨、计算零流量 #EXTINF 总时长
+        if (typeof hlsTopologyInspectItem === "function") {
+            hlsTopologyInspectItem(info);
+        }
+
         // 通知视频浮窗更新
         videoFloatNotify(info.tabId);
 
@@ -536,6 +541,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         // 当前标签
         if (Message.type) {
             delete cacheData[Message.tabId];
+            typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(Message.tabId);
             (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
             clearRedundant();
             videoFloatNotify(Message.tabId);
@@ -546,11 +552,18 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         for (let item in cacheData) {
             if (item == Message.tabId) { continue; }
             delete cacheData[item];
+            typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(Number(item));
             videoFloatNotify(Number(item));
         }
         (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
         clearRedundant();
         sendResponse("OK");
+        return true;
+    }
+    // 页面 <video> 零请求捕获的封面缩略图上报
+    if (Message.Message == "videoThumbnailReport") {
+        typeof hlsAttachVideoThumbnail === "function" && hlsAttachVideoThumbnail(Message, sender);
+        sendResponse("ok");
         return true;
     }
     // 清理冗余数据
@@ -684,6 +697,7 @@ chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
     // console.log('onUpdated', tabId, changeInfo, tab);
     if (changeInfo.status && changeInfo.status == "loading" && G.autoClearMode == 2) {
         G.urlMap.delete(tabId);
+        typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(tabId);
         chrome.alarms.get("save", function (alarm) {
             if (!alarm) {
                 delete cacheData[tabId];
@@ -745,6 +759,7 @@ chrome.webNavigation.onCommitted.addListener(function (details) {
     if (details.frameId == 0 && (!['auto_subframe', 'manual_subframe', 'form_submit'].includes(details.transitionType)) && G.autoClearMode == 1) {
         delete cacheData[details.tabId];
         G.urlMap.delete(details.tabId);
+        typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(details.tabId);
         (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
         SetIcon({ tabId: details.tabId });
     }
@@ -816,6 +831,7 @@ const runCommands = (command, data) => {
         chrome.tabs.create({ url: "m3u8.html" });
     } else if (command == "clear") {
         delete cacheData[G.tabId];
+        typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(G.tabId);
         (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
         clearRedundant();
         SetIcon({ tabId: G.tabId });
@@ -1148,7 +1164,10 @@ function clearRedundant() {
 
         // 清理
         G.urlMap.forEach((_, key) => {
-            !allTabId.has(key) && G.urlMap.delete(key);
+            if (!allTabId.has(key)) {
+                G.urlMap.delete(key);
+                typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(key);
+            }
         });
 
         // 清理脚本

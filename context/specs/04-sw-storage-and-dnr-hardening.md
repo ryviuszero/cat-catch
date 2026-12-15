@@ -29,7 +29,7 @@ Eliminate background data-loss bugs, rule ID collisions, and idle browser overhe
 
 ## Status
 
-planned
+active
 
 ## Dependencies
 

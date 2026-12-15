@@ -191,9 +191,19 @@
             return true;
         }
         if (Message.Message == "getM3u8Cache") {
+            if (Message.url && m3u8Text.has(Message.url)) {
+                sendResponse({ success: true, data: m3u8Text.get(Message.url) });
+                return true;
+            }
             fetch(Message.url, { method: "GET", cache: "force-cache" })
-                .then(response => response.text())
-                .then(text => sendResponse({ success: true, data: text }))
+                .then(response => response.ok ? response.text() : Promise.reject(response.status))
+                .catch(() => fetch(Message.url, { method: "GET" }).then(r => r.ok ? r.text() : Promise.reject(r.status)))
+                .then(text => {
+                    if (text && text.length <= 2 * 1024 * 1024 && text.trimStart().startsWith("#EXTM3U")) {
+                        m3u8Text.set(Message.url, text);
+                    }
+                    sendResponse({ success: true, data: text });
+                })
                 .catch(() => sendResponse({ success: false, error: "Failed to fetch" }));
             return true;
         }
@@ -324,4 +334,107 @@
             return false;
         }
     }
+
+    // 零网络请求 <video> 封面缩略图自动提取（跳过纯黑起播帧，跨域受限时回退 poster）
+    const capturedVideoState = new WeakMap(); // video -> { src: string, hasNonBlack: boolean, attempts: number }
+    let thumbCanvas = null;
+
+    function safeRuntimeSend(payload) {
+        if (!chrome.runtime || !chrome.runtime.id) { return; }
+        try {
+            chrome.runtime.sendMessage(payload, function () {
+                void chrome.runtime.lastError;
+            });
+        } catch (_) { /* context invalidated */ }
+    }
+
+    function tryCaptureVideoCover(video) {
+        if (!video || video.tagName !== "VIDEO") { return; }
+        if (!chrome.runtime || !chrome.runtime.id) { return; }
+        const src = video.currentSrc || video.src || "";
+        let st = capturedVideoState.get(video);
+        if (!st || st.src !== src) {
+            st = { src, hasNonBlack: false, hasReportedAny: false, attempts: 0 };
+            capturedVideoState.set(video, st);
+        }
+        if (st.hasNonBlack || st.attempts >= 5) { return; }
+
+        const vw = video.videoWidth || 0;
+        const vh = video.videoHeight || 0;
+        if (video.readyState >= 2 && vw >= 64 && vh >= 36) {
+            st.attempts++;
+            try {
+                if (!thumbCanvas) {
+                    thumbCanvas = document.createElement("canvas");
+                }
+                const tw = 96;
+                const th = Math.max(36, Math.min(96, Math.round(tw * vh / vw)));
+                thumbCanvas.width = tw;
+                thumbCanvas.height = th;
+                const ctx = thumbCanvas.getContext("2d", { willReadFrequently: true });
+                ctx.drawImage(video, 0, 0, tw, th);
+
+                // 4x4 网格采样亮度，避免把 0.0s 纯黑渐入帧锁死为最终封面
+                let lumSum = 0;
+                const samples = 16;
+                const imgData = ctx.getImageData(0, 0, tw, th).data;
+                for (let gy = 0; gy < 4; gy++) {
+                    for (let gx = 0; gx < 4; gx++) {
+                        const px = Math.floor((gx + 0.5) * tw / 4);
+                        const py = Math.floor((gy + 0.5) * th / 4);
+                        const off = (py * tw + px) * 4;
+                        lumSum += 0.299 * imgData[off] + 0.587 * imgData[off + 1] + 0.114 * imgData[off + 2];
+                    }
+                }
+                const avgLum = lumSum / samples;
+                const nonBlack = avgLum >= 8 || video.currentTime >= 3;
+                if (!nonBlack && st.hasReportedAny) {
+                    return;
+                }
+                const dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.72);
+                st.hasReportedAny = true;
+                if (nonBlack) { st.hasNonBlack = true; }
+                safeRuntimeSend({
+                    Message: "videoThumbnailReport",
+                    thumb: dataUrl,
+                    nonBlack,
+                    currentSrc: src,
+                    duration: Number.isFinite(video.duration) ? video.duration : 0,
+                    playing: !video.paused
+                });
+                return;
+            } catch (_) {
+                // 跨域无 CORS 导致 Canvas 污染时回退读取 poster 属性
+            }
+        }
+
+        if (!st.hasReportedAny && video.poster && /^https?:\/\//i.test(video.poster)) {
+            st.hasReportedAny = true;
+            st.hasNonBlack = true;
+            safeRuntimeSend({
+                Message: "videoThumbnailReport",
+                thumb: video.poster,
+                nonBlack: false,
+                currentSrc: src,
+                duration: Number.isFinite(video.duration) ? video.duration : 0,
+                playing: !video.paused
+            });
+        }
+    }
+
+    function onVideoCoverEvent(ev) {
+        const target = ev.target;
+        if (!target || target.tagName !== "VIDEO") { return; }
+        if (ev.type === "timeupdate") {
+            const st = capturedVideoState.get(target);
+            if (st && st.hasNonBlack) { return; }
+            if (target.currentTime < 0.4) { return; }
+        }
+        tryCaptureVideoCover(target);
+    }
+
+    document.addEventListener("loadeddata", onVideoCoverEvent, true);
+    document.addEventListener("seeked", onVideoCoverEvent, true);
+    document.addEventListener("play", onVideoCoverEvent, true);
+    document.addEventListener("timeupdate", onVideoCoverEvent, true);
 })();

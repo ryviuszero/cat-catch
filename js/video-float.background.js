@@ -136,6 +136,19 @@ function videoFloatGetData(sender) {
             merge: videoFloatMergeable(item),
             isPlay: videoFloatIsPlay(item),
             picture: isPicture(item),
+            thumbnail: item.thumbnail || undefined,
+            duration: Number(item.hlsInfo?.duration || item.duration) || 0,
+            isActiveVideo: Boolean(item._isActiveVideo),
+            hlsInfo: item.hlsInfo ? {
+                isMaster: Boolean(item.hlsInfo.isMaster),
+                isLive: Boolean(item.hlsInfo.isLive),
+                isShortClip: Boolean(item.hlsInfo.isShortClip),
+                duration: Number(item.hlsInfo.duration) || 0,
+                selectedVariantUrl: item.hlsInfo.selectedVariantUrl || null,
+                selectedAudioUrl: item.hlsInfo.selectedAudioUrl || null,
+                variants: Array.isArray(item.hlsInfo.variants) ? item.hlsInfo.variants : [],
+                subPlaylists: Array.isArray(item.hlsInfo.subPlaylists) ? item.hlsInfo.subPlaylists : []
+            } : undefined,
             // 页面内解码得到的轨道 地址会随接收进度更新
             capture: item.ump ? { videoId: item.ump.videoId, received: item.ump.received, total: item.ump.total, complete: item.ump.complete, mime: item.ump.mime } : undefined
         };

@@ -6,6 +6,8 @@ const _type = params.get("type");
 // 当前页面
 const $mediaList = $('#mediaList');
 const $current = $("<div></div>");
+const $shortClipsDrawer = $(`<details id="shortClipsDrawer" class="short-clips-drawer hide"><summary class="short-clips-summary"></summary><div class="short-clips-list"></div></details>`);
+const $shortClipsList = $shortClipsDrawer.find(".short-clips-list");
 const $currentCount = $("#currentTab #quantity");
 let currentCount = 0;
 // 其他页面
@@ -115,12 +117,15 @@ function AddMedia(data, currentTab = true) {
         <div class="panel">
             <div class="panel-heading">
                 <input type="checkbox" class="DownCheck"/>
-                ${G.ShowWebIco ? `<img class="favicon ${!data.favIconUrl ? "faviconFlag" : ""}" requestId="${data.requestId}" src="${data.favIconUrl}"/>` : ""}
+                <img class="media-thumb hide" alt=""/>
+                ${G.ShowWebIco ? `<img class="favicon ${!data.favIconUrl ? "faviconFlag" : ""}" requestId="${escapeHtml(data.requestId)}" src="${escapeHtml(data.favIconUrl || "")}"/>` : ""}
                 <img src="img/regex.png" class="regex ${data.isRegex ? "" : "hide"}" title="${i18n.regexTitle}"/>
                 <span class="group">${data.group && G.showGroup ? `[${data.group}]` : ""}</span>
-                <span class="name ${data.parsing || data.isRegex || data.tabId == -1 ? "bold" : ""}">${trimName}</span>
+                <span class="name ${data.parsing || data.isRegex || data.tabId == -1 ? "bold" : ""}">${escapeHtml(trimName)}</span>
+                <select class="quality-select hide" title="${i18n.resolution || "Quality"}"></select>
+                <span class="duration-badge hide"></span>
                 <span class="offscreen-status hide"></span>
-                <span class="size ${data.size ? "" : "hide"}">${data.size}</span>
+                <span class="size ${data.size ? "" : "hide"}">${escapeHtml(data.size || "")}</span>
                 <img src="img/copy.png" class="icon copy" id="copy" title="${i18n.copy}"/>
                 <img src="img/parsing.png" class="icon parsing ${data.parsing ? "" : "hide"}" id="parsing" data-type="${data.parsing}" title="${i18n.parser}"/>
                 <img src="img/play.png" class="icon play ${data.isPlay ? "" : "hide"}" id="play" title="${i18n.preview}"/>
@@ -142,7 +147,8 @@ function AddMedia(data, currentTab = true) {
                     <div id="catDownFFmpeg"><img src="img/send2ffmpeg.svg" class="icon send2ffmpeg" title="${i18n.sendFfmpeg}"/></div>
                     <div><img src="img/invoke.svg" class="icon invoke" title="${i18n.invoke}"/></div>
                 </div>
-                <a href="${data.url}" target="_blank">${data.url}</a>
+                <a href="${escapeHtml(data.url)}" target="_blank" class="raw-primary-url">${escapeHtml(data.url)}</a>
+                <div class="folded-suburls-host"></div>
                 <br>
                 <img id="screenshots" class="hide"/>
                 <video id="preview" class="hide" controls></video>
@@ -282,6 +288,26 @@ function AddMedia(data, currentTab = true) {
     catDownload(pair, { ffmpeg: "merge" });
     return false;
   });
+  // 清晰度下拉选择器变更（阻止冒泡避免触发展开详情）
+  data.html.find(".quality-select").on("click mousedown", function (event) {
+    event.stopPropagation();
+  }).on("change", function (event) {
+    event.stopPropagation();
+    const chosenUrl = this.value;
+    data._selectedVariantUrl = chosenUrl;
+    const variants = data.hlsInfo?.variants || [];
+    const hit = variants.find(v => v.url === chosenUrl);
+    if (hit) {
+      data._selectedAudioUrl = hit.audioUrl || null;
+      const dur = data.hlsInfo?.duration || data.duration || 0;
+      if (hit.bandwidth > 0 && dur > 0) {
+        const estBytes = Math.round((hit.bandwidth / 8) * dur);
+        data._size = estBytes;
+        data.html.find(".size").text(byteToSize(estBytes)).removeClass("hide");
+      }
+    }
+  });
+  syncMediaCardMetadata(data);
   umpRefresh(data);
   //点击复制网址
   data.html.find('#copy').click(async function (event) {
@@ -440,8 +466,10 @@ function AddMedia(data, currentTab = true) {
   });
   // 多选框 创建checked属性 值和checked状态绑定
   data._checked = checkboxState;
+  data._userToggledCheck = false;
   data.html.find(".DownCheck").prop("checked", data._checked);
-  data.html.find('input').click(function (event) {
+  data.html.find('.DownCheck').click(function (event) {
+    data._userToggledCheck = true;
     data._checked = this.checked;
     mergeDownButton();
     event.originalEvent.cancelBubble = true;
@@ -452,7 +480,7 @@ function AddMedia(data, currentTab = true) {
     },
     set(newValue) {
       data._checked = newValue;
-      data.html.find('input').prop("checked", newValue);
+      data.html.find('.DownCheck').prop("checked", newValue);
     }
   });
   // 数据发送
@@ -771,6 +799,8 @@ $('#Clear').click(function () {
   if (activeTab) {
     currentCount = 0;
     $current.empty();
+    $shortClipsList.empty();
+    $shortClipsDrawer.addClass("hide");
   } else {
     allCount = 0;
     $all.empty();
@@ -1027,7 +1057,8 @@ const interval = setInterval(async function () {
       });
     }
 
-    $mediaList.append($current);
+    $mediaList.append($current, $shortClipsDrawer);
+    reconcileShortClipsDrawer();
     UItoggle();
     hydrateOffscreenProgress();
   });
@@ -1043,9 +1074,10 @@ const interval = setInterval(async function () {
     if (Message.Message == "popupAddData") {
       const html = AddMedia(Message.data, Message.data.tabId == G.tabId);
       if (Message.data.tabId == G.tabId) {
-        !currentCount && $mediaList.append($current);
+        !currentCount && $mediaList.append($current, $shortClipsDrawer);
         currentCount++;
         $current[G.reverse ? 'prepend' : 'append'](html);
+        reconcileShortClipsDrawer();
         UItoggle();
       } else if (allCount) {
         allCount++;
@@ -1055,20 +1087,29 @@ const interval = setInterval(async function () {
       sendResponse("OK");
       return true;
     }
-    // 更新资源 页面内解码得到的轨道 大小 / 进度 / 地址 随播放变化
+    // 更新资源（UMP 轨道进度、HLS Master/子清单拓扑聚合、#EXTINF 时长、视频封面缩略图）
     if (Message.Message == "popupUpdateData") {
-      for (const list of allData.values()) {
+      for (const [isCur, list] of allData.entries()) {
         const data = list.get(Message.data.requestId);
         if (!data) { continue; }
         data.url = Message.data.url;
-        data.ump = Message.data.ump;
-        data._size = Message.data.size;
+        if (Message.data.ump) { data.ump = Message.data.ump; }
+        if (Message.data.size) { data._size = Message.data.size; }
+        if (Message.data.hlsInfo) { data.hlsInfo = Message.data.hlsInfo; }
+        if (Message.data.thumbnail) { data.thumbnail = Message.data.thumbnail; }
+        if (Message.data.duration) { data.duration = Message.data.duration; }
+        if (Message.data._isActiveVideo) { data._isActiveVideo = true; }
+        if (Message.data._m3u8Content) { data._m3u8Content = Message.data._m3u8Content; }
+        syncMediaCardMetadata(data);
         umpRefresh(data);
+        if (isCur) {
+          reconcileShortClipsDrawer();
+        }
       }
       sendResponse("OK");
       return true;
     }
-    // 移除资源 页面换了视频 之前的轨道已经失效
+    // 移除资源（页面换了视频，或子 M3U8 被聚合折叠进父 Master 卡片）
     if (Message.Message == "popupRemoveData") {
       for (const [currentTab, list] of allData) {
         const data = list.get(Message.data.requestId);
@@ -1076,6 +1117,9 @@ const interval = setInterval(async function () {
         data.html.remove();
         list.delete(Message.data.requestId);
         currentTab ? currentCount-- : allCount--;
+        if (currentTab) {
+          reconcileShortClipsDrawer();
+        }
       }
       UItoggle();
       sendResponse("OK");
@@ -1139,6 +1183,132 @@ const interval = setInterval(async function () {
 window.addEventListener('beforeunload', function () {
   chrome.runtime.sendMessage(chrome.runtime.id, { Message: "clearRedundant" });
 });
+
+// 同步聚合媒体卡片元数据：封面缩略图、清晰度选择器、零流量时长徽章与已折叠子清单
+function syncMediaCardMetadata(data) {
+  if (!data || !data.html) { return; }
+
+  const $thumb = data.html.find(".media-thumb");
+  if (data.thumbnail) {
+    if ($thumb.attr("src") !== data.thumbnail) {
+      $thumb.attr("src", data.thumbnail);
+    }
+    $thumb.removeClass("hide");
+  } else {
+    $thumb.addClass("hide");
+  }
+
+  const $select = data.html.find(".quality-select");
+  const variants = data.hlsInfo?.isMaster && Array.isArray(data.hlsInfo.variants) ? data.hlsInfo.variants : [];
+  if (variants.length > 0) {
+    const sig = variants.map(v => v.url).join("|");
+    if ($select.data("sig") !== sig) {
+      $select.data("sig", sig);
+      $select.empty();
+      for (const v of variants) {
+        const $opt = $("<option></option>").val(v.url).text(v.label);
+        $select.append($opt);
+      }
+      const initialUrl = data._selectedVariantUrl || data.hlsInfo.selectedVariantUrl || variants[0].url;
+      $select.val(initialUrl);
+      data._selectedVariantUrl = $select.val() || variants[0].url;
+      const picked = variants.find(v => v.url === data._selectedVariantUrl) || variants[0];
+      data._selectedAudioUrl = picked.audioUrl || null;
+    }
+    $select.removeClass("hide");
+  } else {
+    $select.addClass("hide");
+  }
+
+  const $dur = data.html.find(".duration-badge");
+  const durSec = Number(data.hlsInfo?.duration || data.duration) || 0;
+  if (data.hlsInfo?.isLive) {
+    $dur.text(i18n.liveBadge || "LIVE").addClass("live").removeClass("hide");
+  } else if (durSec > 0 && Number.isFinite(durSec)) {
+    $dur.text(secToTime(Math.round(durSec))).removeClass("live").removeClass("hide");
+  } else {
+    $dur.addClass("hide").removeClass("live").text("");
+  }
+
+  if (!data.ump && data._size && data._size >= 1024) {
+    data.html.find(".size").text(byteToSize(data._size)).removeClass("hide");
+  }
+
+  data.html.find(".raw-primary-url").attr("href", data.url).text(data.url);
+  const $subHost = data.html.find(".folded-suburls-host");
+  const subs = data.hlsInfo?.subPlaylists || [];
+  if (subs.length > 0) {
+    const subSig = subs.map(s => s.url).join("|");
+    if ($subHost.data("sig") !== subSig) {
+      $subHost.data("sig", subSig);
+      const $details = $(`<details class="folded-suburls"><summary></summary><div class="sub-list"></div></details>`);
+      $details.find("summary").text(`${i18n.subPlaylists || "Folded sub-playlists"} (${subs.length})`);
+      const $list = $details.find(".sub-list");
+      for (const sub of subs) {
+        const $row = $(`<div class="folded-suburl-item"><span class="sub-label"></span><a target="_blank"></a><img src="img/copy.png" class="icon sub-copy" title="${escapeHtml(i18n.copy || "Copy")}"/></div>`);
+        $row.find(".sub-label").text(`[${sub.label}]`);
+        $row.find("a").attr("href", sub.url).text(sub.url);
+        $row.find(".sub-copy").click(function (ev) {
+          ev.stopPropagation();
+          navigator.clipboard.writeText(sub.url);
+          Tips(i18n.copiedToClipboard);
+        });
+        $list.append($row);
+      }
+      $subHost.empty().append($details);
+    }
+  } else {
+    $subHost.empty().removeData("sig");
+  }
+}
+
+// 自动将 <20s 的短视频/贴片广告 M3U8 收纳进底部折叠抽屉（仅在当前页存在主视频时生效）
+function reconcileShortClipsDrawer() {
+  const tabMap = allData.get(true);
+  if (!tabMap || tabMap.size === 0) {
+    $shortClipsDrawer.addClass("hide");
+    return;
+  }
+  const items = Array.from(tabMap.values());
+  const hasPrimary = items.some(d => {
+    const dur = Number(d.hlsInfo?.duration || d.duration) || 0;
+    if (d.hlsInfo?.isMaster || d.hlsInfo?.isLive || dur >= 20) { return true; }
+    if (!isM3U8(d) && !isPicture(d) && !isJSON(d) && ((Number(d._size) || 0) >= 2 * 1024 * 1024 || dur >= 20)) {
+      return true;
+    }
+    return false;
+  });
+
+  let shortCount = 0;
+  for (const d of items) {
+    if (!d.html) { continue; }
+    const dur = Number(d.hlsInfo?.duration || d.duration) || 0;
+    const isShort = hasPrimary && isM3U8(d) && !d.hlsInfo?.isMaster && !d.hlsInfo?.isLive &&
+      dur > 0 && dur < 20 && !d._isActiveVideo;
+
+    if (isShort) {
+      shortCount++;
+      if (!d._inShortDrawer) {
+        d._inShortDrawer = true;
+        $shortClipsList.append(d.html);
+        if (!d._userToggledCheck) {
+          d.checked = false;
+        }
+      }
+    } else if (d._inShortDrawer) {
+      d._inShortDrawer = false;
+      $current[G.reverse ? "prepend" : "append"](d.html);
+    }
+  }
+
+  if (shortCount > 0) {
+    $shortClipsDrawer.find(".short-clips-summary").text(`${i18n.shortClipsDrawer || "Short clips / previews"} (${shortCount})`);
+    $shortClipsDrawer.removeClass("hide");
+  } else {
+    $shortClipsDrawer.addClass("hide");
+  }
+  currentCount = tabMap.size;
+}
 
 // 后台 Offscreen 一键静默下载与混流 UI 绑定
 function startPopupOffscreenDownload(data, batch = false) {

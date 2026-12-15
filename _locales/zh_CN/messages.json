@@ -1091,5 +1091,14 @@
         "content": "$2"
       }
     }
+  },
+  "shortClipsDrawer": {
+    "message": "短片段 / 广告预览"
+  },
+  "subPlaylists": {
+    "message": "已聚合子清单"
+  },
+  "liveBadge": {
+    "message": "直播"
   }
 }

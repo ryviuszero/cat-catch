@@ -29,7 +29,7 @@ Replace the confusing flat list of scattered `index.m3u8` / sub-variant / ad-cli
 
 ## Status
 
-active
+completed
 
 ## Dependencies
 

@@ -1091,5 +1091,14 @@
         "content": "$2"
       }
     }
+  },
+  "shortClipsDrawer": {
+    "message": "Short clips / previews"
+  },
+  "subPlaylists": {
+    "message": "Folded sub-playlists"
+  },
+  "liveBadge": {
+    "message": "LIVE"
   }
 }
