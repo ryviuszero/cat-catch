@@ -5,11 +5,11 @@
 | Layer | Technology | Role |
 | --- | --- | --- |
 | Extension Runtime | Manifest V3 (Chrome 109+ / Edge) + MV2 compat (`manifest.firefox.json`) | Unpacked vanilla JS extension (`sourceType: "script"`) |
-| Background Service Worker | `js/background.js`, `js/init.js`, `js/function.js`, `js/video-float.background.js`, `js/ump.background.js` | `webRequest` sniffing, `declarativeNetRequest` header rules, per-tab session state |
-| Offscreen Media Worker (Planned) | `offscreen.html` + `js/offscreen.js` (`chrome.offscreen`) | Headless background M3U8/dual-track downloading, WebCrypto AES-128 decryption, Mediabunny MP4 muxing, OPFS staging |
-| Page Scripts | `js/content-script.js`, `js/video-float.js` (`ISOLATED`), `catch-script/*.js` (`MAIN`) | DOM `<video>` binding, thumbnail capture, floating UI, XHR/Fetch/WebCrypto/MSE/UMP hooks |
+| Background Service Worker | `js/background.js`, `js/init.js`, `js/function.js`, `js/hls-topology.js`, `js/offscreen.background.js`, `js/video-float.background.js`, `js/ump.background.js` | `webRequest` sniffing, M3U8 topology folding, `declarativeNetRequest` 4-namespace header rules, `MediaData_<tabId>` session state |
+| Offscreen Media Worker | `offscreen.html` + `js/offscreen.js` + `js/remuxer.js` (`chrome.offscreen`) | Silent 1-click background Master/Media M3U8 & dual-track downloading, WebCrypto AES-128 decryption, Mediabunny MP4 muxing, OPFS staging |
+| Page Scripts | `js/content-script.js`, `js/video-float-loader.js` + lazy `js/video-float.js` (`ISOLATED`), `catch-script/*.js` (`MAIN`) | DOM `<video>` binding, zero-request thumbnail capture, on-demand floating UI, XHR/Fetch/SubtleCrypto/MSE/UMP hooks |
 | UI Pages | `popup.html`, `preview.html`, `m3u8.html`, `mpd.html`, `downloader.html`, `options.html` | Vanilla HTML/CSS + jQuery (`lib/jquery.min.js`) + `lib/hls.min.js` |
-| Media & Muxing Libraries | `lib/` (`Mediabunny`, `hls.min.js`, `mpd-parser.min.js`) | Lossless MPEG-TS / fMP4 / WebM demuxing & MP4/MKV muxing without external servers |
+| Media & Muxing Libraries | `lib/` (`mediabunny.min.js`, `m3u8-parser.min.js`, `hls.min.js`, `mpd-parser.min.js`) | Lossless MPEG-TS / fMP4 / WebM demuxing & fast-start MP4/M4A/MKV muxing offline |
 | Test Harness | `tests/run.js` + `tests/lib/harness.js` (Node 18+ & local Chrome via CDP) | End-to-end browser extension regression suite |
 
 ## System Boundaries

@@ -598,6 +598,20 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         });
         return true;
     }
+    // 轻量探测器检测到当前 frame 出现 <video>/<audio> 时，按需把完整的 video-float.js 注入该 frame
+    if (Message.Message == "videoFloatInject") {
+        if (!sender.tab || !chrome.scripting) {
+            sendResponse(false);
+            return true;
+        }
+        chrome.scripting.executeScript({
+            target: { tabId: sender.tab.id, frameIds: [sender.frameId ?? 0] },
+            files: ["js/video-float.js"]
+        }, function () {
+            sendResponse(!chrome.runtime.lastError);
+        });
+        return true;
+    }
     // 视频浮窗 按需把库注入到浮窗所在的 frame (和 content-script 同一个环境) 预览 m3u8 需要 hls.js 二维码需要 jquery.qrcode
     if (Message.Message == "videoFloatLib") {
         const files = VIDEO_FLOAT_LIBS[Message.lib];

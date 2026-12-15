@@ -63,23 +63,22 @@
         }
 
         /**
-         * 设置iframe处理，删除sandbox属性
-         * 解决 issues #576
+         * 非破坏性处理 iframe sandbox 属性：
+         * 不对已挂载运行的 iframe 执行 cloneNode + replaceChild（防止打断父页面与播放器子框架的 contentWindow 通信），
+         * 仅在未完成加载的新 iframe 上原地移除 sandbox；已加载的子框架由后台 chrome.scripting allFrames 注入覆盖
          */
         setupIframeProcessing() {
-            document.addEventListener('DOMContentLoaded', () => {
-                const processIframe = (iframe) => {
-                    if (iframe && iframe.hasAttribute && iframe.hasAttribute('sandbox')) {
-                        const clonedIframe = iframe.cloneNode(true);
-                        clonedIframe.removeAttribute('sandbox');
-                        if (iframe.parentNode) {
-                            iframe.parentNode.replaceChild(clonedIframe, iframe);
-                        }
-                    }
-                };
+            const processIframe = (iframe) => {
+                if (!iframe || !iframe.hasAttribute || !iframe.hasAttribute('sandbox')) {
+                    return;
+                }
+                // 仅在尚未建立活动窗口或未绑定 src 时原地移除属性，绝不替换 DOM 节点
+                if (!iframe.isConnected || !iframe.getAttribute('src')) {
+                    iframe.removeAttribute('sandbox');
+                }
+            };
 
-                document.querySelectorAll('iframe').forEach(processIframe);
-
+            const attachObserver = () => {
                 const observer = new MutationObserver((mutationsList) => {
                     for (const mutation of mutationsList) {
                         if (mutation.type === 'childList') {
@@ -93,8 +92,17 @@
                         }
                     }
                 });
-                observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
-            });
+                const rootEl = document.body || document.documentElement;
+                if (rootEl) {
+                    observer.observe(rootEl, { childList: true, subtree: true });
+                }
+            };
+
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', attachObserver, { once: true });
+            } else {
+                attachObserver();
+            }
         }
 
         /**

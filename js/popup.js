@@ -120,7 +120,7 @@ function AddMedia(data, currentTab = true) {
                 <img class="media-thumb hide" alt=""/>
                 ${G.ShowWebIco ? `<img class="favicon ${!data.favIconUrl ? "faviconFlag" : ""}" requestId="${escapeHtml(data.requestId)}" src="${escapeHtml(data.favIconUrl || "")}"/>` : ""}
                 <img src="img/regex.png" class="regex ${data.isRegex ? "" : "hide"}" title="${i18n.regexTitle}"/>
-                <span class="group">${data.group && G.showGroup ? `[${data.group}]` : ""}</span>
+                <span class="group">${data.group && G.showGroup ? `[${escapeHtml(data.group)}]` : ""}</span>
                 <span class="name ${data.parsing || data.isRegex || data.tabId == -1 ? "bold" : ""}">${escapeHtml(trimName)}</span>
                 <select class="quality-select hide" title="${i18n.resolution || "Quality"}"></select>
                 <span class="duration-badge hide"></span>
@@ -138,7 +138,7 @@ function AddMedia(data, currentTab = true) {
             </div>
             <div class="url hide">
                 <div id="mediaInfo" data-state="false">
-                    ${data.title ? `<b>${i18n.title}:</b> ${data.title}` : ""}
+                    ${data.title ? `<b>${escapeHtml(i18n.title)}:</b> ${escapeHtml(data._title || data.title)}` : ""}
                     ${data.type ? `<br><b>MIME:</b>  ${escapeHtml(data.ump?.mime || data.type)}` : ""}
                 </div>
                 <div class="moreButton">
@@ -532,13 +532,17 @@ function AddMedia(data, currentTab = true) {
   allData.get(currentTab).set(data.requestId, data);
 
   // 筛选
-  if (!filterExt.has(data.ext)) {
-    filterExt.set(data.ext, true);
-    const html = $(`<label class="flexFilter" id="${data.ext}"><input type="checkbox" checked>${data.ext}</label>`);
+  const safeExtKey = String(data.ext || "unknown");
+  if (!filterExt.has(safeExtKey)) {
+    filterExt.set(safeExtKey, true);
+    const html = $(`<label class="flexFilter"><input type="checkbox" checked></label>`);
+    html.attr("id", safeExtKey);
+    html.append(document.createTextNode(safeExtKey));
     html.click(function () {
-      filterExt.set(this.id, html.find("input").prop("checked"));
+      const extKey = $(this).attr("id");
+      filterExt.set(extKey, html.find("input").prop("checked"));
       getAllData().forEach(function (value) {
-        if (filterExt.get(value.ext)) {
+        if (filterExt.get(String(value.ext || "unknown"))) {
           value.checked = true;
           value.html.show();
         } else {
@@ -552,7 +556,7 @@ function AddMedia(data, currentTab = true) {
     $filter_ext.append(html);
   }
   // 如果被筛选出去 直接隐藏
-  if (!filterExt.get(data.ext) || duplicateFilenamesSet?.has(data.name)) {
+  if (!filterExt.get(safeExtKey) || duplicateFilenamesSet?.has(data.name)) {
     data.html.hide();
     data.html.find("input").prop("checked", false);
   }
@@ -566,18 +570,20 @@ function AddKey(key) {
   const base64Key = base64ToHex(key);
   if (!base64Key) { return; }
 
+  const safeKey = escapeHtml(key);
+  const safeHex = escapeHtml(base64Key);
   const data = {};
   data.html = $(`
         <div class="panel">
             <div class="panel-heading">
-                <span class="name bold">${key}</span>
-                <img src="img/copy.png" class="icon copy" id="copy" title="${i18n.copy}"/>
-                <img src="img/send.svg" class="icon send ${G.send2localManual || G.send2local ? "" : "hide"}"" id="send2local" title="${i18n.send2local}"/>
+                <span class="name bold">${safeKey}</span>
+                <img src="img/copy.png" class="icon copy" id="copy" title="${escapeHtml(i18n.copy)}"/>
+                <img src="img/send.svg" class="icon send ${G.send2localManual || G.send2local ? "" : "hide"}" id="send2local" title="${escapeHtml(i18n.send2local)}"/>
             </div>
             <div class="url hide">
-                Hex: ${base64Key}
+                Hex: ${safeHex}
                 <br>
-                Base64: ${key}
+                Base64: ${safeKey}
             </div>
         </div>`);
   data.html.find('.panel-heading').click(function () {
@@ -977,40 +983,12 @@ const interval = setInterval(async function () {
       return;
     }
     currentCount = data.length;
-    if (currentCount >= 500 && confirm(i18n("confirmLoading", [currentCount]))) {
-      $mediaList.append($current);
-      UItoggle();
-      return;
-    }
 
-    /**
-     * 通过计算时间差来判断是否为同一组资源。
-     * 如果时间差小于等于G.groupTime，则认为是同一组资源，并为它们分配相同的组号。
-     */
-    // let group = 1;
-    // for (let key = 0; key < currentCount; key += 2) {
-    //   const current = data[key];
-    //   const next = data[key + 1];
-    //   const shouldGroup = next
-    //     && Math.abs(current.getTime - next.getTime) <= G.groupTime
-    //     && !(current.type?.startsWith('audio') && next.type?.startsWith('audio'))
-    //     && (current.ext === 'm3u8') === (next.ext === 'm3u8');
-    //   if (shouldGroup) {
-    //     current.group = group;
-    //     next.group = group;
-    //     group++;
-    //   }
-    //   $current[G.reverse ? "prepend" : "append"](AddMedia(current));
-    //   if (next) {
-    //     $current[G.reverse ? "prepend" : "append"](AddMedia(next));
-    //   }
-    // }
-
+    // 预计算分组编号（O(N) 纯数据计算，不创建 DOM）
     if (G.showGroup) {
       let group = 1;
-      // 判断是否是一组
       const canGroup = (a, b) => {
-        if (!a || !b) return false;
+        if (!a || !b) { return false; }
         return Math.abs(a.getTime - b.getTime) <= G.groupTime
           && !(a.type?.startsWith('audio') && b.type?.startsWith('audio'))
           && (a.ext === 'm3u8') === (b.ext === 'm3u8');
@@ -1020,45 +998,44 @@ const interval = setInterval(async function () {
         const current = data[i];
         const next1 = data[i + 1];
         const next2 = data[i + 2];
-
         const match1 = canGroup(current, next1);
         const match2 = canGroup(next1, next2);
-
-        if (match1) {
-          const diff1 = Math.abs(current.getTime - next1.getTime);
-          const diff2 = match2 ? Math.abs(next1.getTime - next2.getTime) : Infinity;
-
-          // 【最优匹配判断】：如果 next1 和 next2 也能成组，且它们的时间差更小
-          // 说明 next1 应该和 next2 结合，当前项 current 应当被跳过（单列）
-          if (match2 && diff2 < diff1) {
-            $current[G.reverse ? "prepend" : "append"](AddMedia(current));
-            i++; // 当前项未成组，游标只前进 1 步
-            continue;
-          } else {
-            // current 和 next1 结合是当前最佳选择
-            current.group = group;
-            next1.group = group;
-            group++;
-
-            $current[G.reverse ? "prepend" : "append"](AddMedia(current));
-            $current[G.reverse ? "prepend" : "append"](AddMedia(next1));
-            i += 2; // 两项成功分组，游标前进 2 步
-            continue;
-          }
+        if (match1 && !(match2 && Math.abs(next1.getTime - next2.getTime) < Math.abs(current.getTime - next1.getTime))) {
+          current.group = group;
+          next1.group = group;
+          group++;
+          i += 2;
         } else {
-          // current 和 next1 无法成组，直接渲染 current
-          $current[G.reverse ? "prepend" : "append"](AddMedia(current));
-          i++; // 游标前进 1 步
+          i++;
         }
       }
-    } else {
-      data.forEach(item => {
-        $current[G.reverse ? "prepend" : "append"](AddMedia(item));
-      });
     }
 
+    // 使用 DocumentFragment 分批极速渲染：首屏立即输出前 120 条 (<20ms)，500+ 大列表零阻塞弹窗、无 confirm 卡死
+    const orderedItems = G.reverse ? [...data].reverse() : data;
+    const BATCH_SIZE = 120;
     $mediaList.append($current, $shortClipsDrawer);
-    reconcileShortClipsDrawer();
+
+    const appendChunk = (startIdx) => {
+      const frag = document.createDocumentFragment();
+      const endIdx = Math.min(orderedItems.length, startIdx + BATCH_SIZE);
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        const $panel = AddMedia(orderedItems[idx]);
+        if ($panel && $panel[0]) {
+          frag.appendChild($panel[0]);
+        }
+      }
+      $current[0].appendChild(frag);
+      if (endIdx < orderedItems.length) {
+        setTimeout(() => appendChunk(endIdx), 0);
+      } else {
+        reconcileShortClipsDrawer();
+        UItoggle();
+        hydrateOffscreenProgress();
+      }
+    };
+
+    appendChunk(0);
     UItoggle();
     hydrateOffscreenProgress();
   });

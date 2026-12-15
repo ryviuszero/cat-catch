@@ -56,7 +56,7 @@
     let frame = 0;
     const floats = new Map();           // video => 浮窗
     const activeOffscreen = new Map();  // requestId => state
-    const startTimes = new WeakMap();   // 媒体元素 => 开始加载的时间 数组
+    const startTimes = window.__catCatchMediaLoadTimes || new WeakMap();   // 复用轻量探测器已记录的媒体加载时间
     const dismissed = new WeakSet();    // 被手动关闭浮窗的 video
     const activated = new WeakSet();    // 播放过的 页面里看不见的音频
     const videos = document.getElementsByTagName("video");

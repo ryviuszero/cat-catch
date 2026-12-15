@@ -223,7 +223,7 @@
     }
     const isFirefox = navigator.userAgent.includes('Firefox');
     const sendAddMedia = (data) => {
-        chrome.runtime.sendMessage({
+        safeRuntimeSend({
             Message: "addMedia",
             url: data.url,
             href: data.href ?? location.href,
@@ -234,6 +234,7 @@
         });
     };
     window.addEventListener("message", (event) => {
+        if (!chrome.runtime || !chrome.runtime.id) { return; }
         const action = ["catCatchAddMedia", "catCatchAddKey", "catCatchFFmpeg", "catCatchFFmpegResult", "catCatchCloseScript", "catCatchUmp"];
         if (!event.data || !event.data.action || event.origin !== window.location.origin || !action.includes(event.data.action)) { return; }
         event.stopPropagation();
@@ -260,7 +261,7 @@
         // 页面内解码 UMP 得到的轨道 (catch-script/ump.js) 交给后台登记到资源列表
         if (event.data.action == "catCatchUmp") {
             if (!event.data.key) { return; }
-            chrome.runtime.sendMessage({ ...event.data, Message: "umpMedia", action: undefined });
+            safeRuntimeSend({ ...event.data, Message: "umpMedia", action: undefined });
             return;
         }
         if (event.data.action == "catCatchAddKey") {
@@ -268,14 +269,14 @@
             if (key instanceof ArrayBuffer || key instanceof Array) {
                 key = ArrayToBase64(key);
             }
-            if (_key.has(key)) { return; }
+            if (!key || _key.has(key)) { return; }
             _key.add(key);
-            chrome.runtime.sendMessage({
+            safeRuntimeSend({
                 Message: "send2local",
                 action: "addKey",
                 data: key,
             });
-            chrome.runtime.sendMessage({
+            safeRuntimeSend({
                 Message: "popupAddKey",
                 data: key,
                 url: event.data.url,
@@ -296,15 +297,15 @@
                 url: event.data.href ?? event.source.location.href,
             };
             data = { ...event.data, ...data };
-            chrome.runtime.sendMessage(data);
+            safeRuntimeSend(data);
         }
         if (event.data.action == "catCatchFFmpegResult") {
             if (!event.data.state || !event.data.tabId) { return; }
-            chrome.runtime.sendMessage({ Message: "catCatchFFmpegResult", ...event.data });
+            safeRuntimeSend({ Message: "catCatchFFmpegResult", ...event.data });
         }
         if (event.data.action == "catCatchCloseScript") {
             if (!event.data.script || !event.isTrusted) { return; }
-            chrome.runtime.sendMessage({ Message: "closeScript", ...event.data });
+            safeRuntimeSend({ Message: "closeScript", ...event.data });
         }
 
     }, { capture: true });

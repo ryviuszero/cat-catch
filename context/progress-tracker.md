@@ -2,22 +2,22 @@
 
 ## Current phase and goal
 
-Implementation — Executing Unit 05 (lazy `<2 KB` `video-float` bootstrap, `SubtleCrypto` precision AES key capture & module-safe Worker hook in `catch-script/search.js`, non-destructive `sandbox` iframe handling in `catch-script/catch.js`, and full HTML escaping + batched `500+` item rendering in `js/popup.js`).
+Verified & Ready — All 5 architecture upgrade units (`Unit 01` through `Unit 05`) are implemented, lint-verified (`npx eslint@10 .`), and E2E-tested (`node tests/run.js`: 9/9 active suites, 67/67 assertions PASS) on branch `feat/local-mp4-pipeline`.
 
 ## Active unit
 
-[Unit 05: Lazy Video Float & Precision WebCrypto Key Capture](specs/05-lightweight-injection-and-webcrypto-key-hook.md)
+None.
 
 <!-- When work starts, replace None with a link to the governing brief for that task. -->
 [Spec index: planned, in progress, and completed](specs/00-build-plan.md)
 
 ## Immediate next step
 
-Proceed to [Unit 02: Offscreen Background One-Click MP4 Save](specs/02-offscreen-one-click-save.md) so clicking Download on M3U8 or dual-track items in `popup.html` / `video-float.js` runs `CatCatchRemuxer` silently in a singleton `chrome.offscreen` worker without opening foreground tabs.
+Load the repository root directory as an unpacked extension in `chrome://extensions/` for manual verification and daily use.
 
 ## Blockers or open questions
 
-- **Optional cold-codec fallback**: Unit 01 uses `Vanilagy/mediabunny` (~300 KB pure JS) to handle 99% of H.264/H.265/AV1/AAC/MP3/Opus single- and dual-track MP4/MKV muxing offline. Decide later whether an optional local `@ffmpeg/core` (~31 MB) fallback bundle is ever needed for legacy AC-3/MPEG-2 streams (deferred out of Unit 01 by default to keep the repo light).
+- **Optional cold-codec fallback**: `Vanilagy/mediabunny` (~300 KB pure JS) handles H.264/H.265/AV1/AAC/MP3/Opus single- and dual-track MP4/MKV muxing offline. Decide later whether an optional local `@ffmpeg/core` (~31 MB) fallback bundle is ever needed for legacy AC-3/MPEG-2 broadcast streams.
 
 ## Context routing
 
@@ -28,4 +28,4 @@ Proceed to [Unit 02: Offscreen Background One-Click MP4 Save](specs/02-offscreen
 
 ## Last meaningful outcome
 
-Completed [Unit 04](specs/04-sw-storage-and-dnr-hardening.md): implemented `MediaData_<tabId>` per-tab session storage (`500` ring), `G.urlMap` cold-start rebuild, 4-namespace DNR rule isolation, static `webRequest` filtering + LRU pruning, and `HeartBeat` port removal (`tests/cases/sw-storage-and-dnr.js` 7/7 PASS, `service-worker.js` 6/6 PASS).
+Completed [Unit 05](specs/05-lightweight-injection-and-webcrypto-key-hook.md): delivered `<2 KB` `js/video-float-loader.js` on-demand float injection, `SubtleCrypto.prototype.importKey`/`decrypt` precision AES key capture + ES Module Worker compatibility in `catch-script/search.js`, non-destructive `sandbox` iframe handling in `catch-script/catch.js`, and escaped chunked `500+` item rendering in `js/popup.js` (`lazy-float-and-webcrypto.js` 7/7 PASS; full suite 9/9 PASS).

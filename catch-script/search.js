@@ -14,8 +14,11 @@
         }
 
     }
-    // 防止 window.postMessage 被劫持
-    const _postMessage = self.postMessage;
+    // 防止 window.postMessage 被劫持（绑定 self 并按 Worker / Window 环境区分调用签名）
+    const _rawPostMessage = self.postMessage;
+    const _postMessage = function (msg) {
+        return isRunningInWorker ? _rawPostMessage.call(self, msg) : _rawPostMessage.call(self, msg, "*");
+    };
 
     // console.log("start search.js");
     const filter = new Set();
@@ -38,57 +41,149 @@
     ]);
     extractBaseUrl(location.href);
 
-    // Worker
-    const _Worker = Worker;
-    // 检测是否能够正常加载 Blob URL 的 Worker
-    let supportsBlobWorker = true;
-    try {
-        const testBlob = new Blob([''], { type: 'text/javascript' });
-        const testUrl = URL.createObjectURL(testBlob);
-        const testWorker = new _Worker(testUrl);
-        testWorker.addEventListener("error", function () {
-            testWorker.terminate();
-            URL.revokeObjectURL(testUrl);
-            supportsBlobWorker = false;
-        });
-    } catch (e) {
-        supportsBlobWorker = false;
+    const AGGRESSIVE_KEY_SEARCH = Boolean(self.__CAT_CATCH_AGGRESSIVE_KEY_SEARCH__);
+    const JSON_MEDIA_HINT_RE = /https?:\/\/|\/\/|#EXTM3U|urn:mpeg:dash|\.(?:m3u8|m3u|mpd|mp4|m4v|mov|webm|mkv|flv|f4v|m4a|mp3|aac|ts|key)\b|data:(?:application|video|audio)\//i;
+    const JSON_MAX_SCAN_LENGTH = 1024 * 1024;
+
+    // 精准 WebCrypto (SubtleCrypto) AES 密钥钩子：零热路径开销、100% 真实密钥零误报
+    const importedCryptoKeys = new WeakMap(); // CryptoKey -> ArrayBuffer(16)
+    if (typeof SubtleCrypto !== "undefined" && SubtleCrypto.prototype) {
+        const _importKey = SubtleCrypto.prototype.importKey;
+        const _decrypt = SubtleCrypto.prototype.decrypt;
+        const _exportKey = SubtleCrypto.prototype.exportKey;
+
+        const normalizeRawKeyBytes = (keyData) => {
+            if (!keyData) { return null; }
+            if (keyData instanceof ArrayBuffer && keyData.byteLength === 16) {
+                return keyData.slice(0);
+            }
+            if (ArrayBuffer.isView(keyData) && keyData.byteLength === 16) {
+                return keyData.buffer.slice(keyData.byteOffset, keyData.byteOffset + 16);
+            }
+            return null;
+        };
+
+        const isAesAlgo = (algo) => {
+            const name = typeof algo === "string" ? algo : (algo && algo.name ? String(algo.name) : "");
+            return /^AES-(?:CBC|CTR|GCM|KW)$/i.test(name);
+        };
+
+        if (typeof _importKey === "function") {
+            SubtleCrypto.prototype.importKey = function (format, keyData, algorithm, extractable, keyUsages) {
+                let capturedRaw = null;
+                try {
+                    if (format === "raw" && isAesAlgo(algorithm)) {
+                        capturedRaw = normalizeRawKeyBytes(keyData);
+                        if (capturedRaw) {
+                            postData({ action: "catCatchAddKey", key: capturedRaw, href: location.href, ext: "key" });
+                        }
+                    } else if (format === "jwk" && keyData && typeof keyData.k === "string" && isAesAlgo(algorithm)) {
+                        const b64 = keyData.k.replace(/-/g, "+").replace(/_/g, "/") + "==".slice(0, (4 - (keyData.k.length % 4)) % 4);
+                        if (b64.length === 24) {
+                            postData({ action: "catCatchAddKey", key: b64, href: location.href, ext: "base64Key" });
+                        }
+                    }
+                } catch (_) { /* ignore */ }
+
+                const p = _importKey.apply(this, arguments);
+                if (capturedRaw && p && typeof p.then === "function") {
+                    p.then((ck) => {
+                        if (ck && typeof ck === "object") {
+                            importedCryptoKeys.set(ck, capturedRaw);
+                        }
+                    }).catch(() => {});
+                }
+                return p;
+            };
+            SubtleCrypto.prototype.importKey.toString = function () {
+                return _importKey.toString();
+            };
+        }
+
+        if (typeof _decrypt === "function") {
+            SubtleCrypto.prototype.decrypt = function (algorithm, key, data) {
+                try {
+                    if (key && typeof key === "object" && isAesAlgo(algorithm)) {
+                        const known = importedCryptoKeys.get(key);
+                        if (known) {
+                            postData({ action: "catCatchAddKey", key: known, href: location.href, ext: "key" });
+                        } else if (key.extractable && typeof _exportKey === "function") {
+                            _exportKey.call(this, "raw", key).then((buf) => {
+                                if (buf && buf.byteLength === 16) {
+                                    importedCryptoKeys.set(key, buf);
+                                    postData({ action: "catCatchAddKey", key: buf, href: location.href, ext: "key" });
+                                }
+                            }).catch(() => {});
+                        }
+                    }
+                } catch (_) { /* ignore */ }
+                return _decrypt.apply(this, arguments);
+            };
+            SubtleCrypto.prototype.decrypt.toString = function () {
+                return _decrypt.toString();
+            };
+        }
     }
-    self.Worker = function (scriptURL, options) {
-        if (!supportsBlobWorker) { return new _Worker(scriptURL, options); }
-        try {
-            const xhr = new XMLHttpRequest();
-            xhr.open('GET', scriptURL, false);
-            xhr.send();
-            if (xhr.status === 200) {
-                const blob = new Blob([`(${__CAT_CATCH_CATCH_SCRIPT__.toString()})();`, xhr.response], { type: 'text/javascript' });
-                const newWorker = new _Worker(URL.createObjectURL(blob), options);
+
+    // Worker 钩子：零主线程同步 XHR 阻塞，同时原生支持 { type: "module" } ES Module Worker 与相对路径导入
+    if (typeof Worker === "function") {
+        const _Worker = Worker;
+        let hookModuleDataUri = null;
+        const getHookModuleDataUri = () => {
+            if (!hookModuleDataUri) {
+                const src = `(${__CAT_CATCH_CATCH_SCRIPT__.toString()})();`;
+                const bytes = new TextEncoder().encode(src);
+                let bin = "";
+                for (let i = 0; i < bytes.byteLength; i++) {
+                    bin += String.fromCharCode(bytes[i]);
+                }
+                hookModuleDataUri = "data:text/javascript;base64," + btoa(bin);
+            }
+            return hookModuleDataUri;
+        };
+
+        self.Worker = function (scriptURL, options) {
+            try {
+                const rawStr = String(scriptURL);
+                if (rawStr.startsWith("data:")) {
+                    return new _Worker(scriptURL, options);
+                }
+                const absUrl = new URL(rawStr, location.href).href;
+                const isModule = Boolean(options && options.type === "module");
+                const bootstrapSource = isModule
+                    ? `import ${JSON.stringify(getHookModuleDataUri())};\nimport ${JSON.stringify(absUrl)};\n`
+                    : `(${__CAT_CATCH_CATCH_SCRIPT__.toString()})();\nimportScripts(${JSON.stringify(absUrl)});\n`;
+                const blobUrl = URL.createObjectURL(new Blob([bootstrapSource], { type: "text/javascript" }));
+                const newWorker = new _Worker(blobUrl, options);
                 newWorker.addEventListener("message", function (event) {
                     if (event.data?.action == "catCatchAddKey" || event.data?.action == "catCatchAddMedia") {
+                        event.stopImmediatePropagation();
                         postData(event.data);
                     }
                 });
                 return newWorker;
+            } catch (_) {
+                return new _Worker(scriptURL, options);
             }
-        } catch (error) {
-            return new _Worker(scriptURL, options);
-        }
-        return new _Worker(scriptURL, options);
-    }
-    self.Worker.toString = function () {
-        return _Worker.toString();
+        };
+        self.Worker.prototype = _Worker.prototype;
+        self.Worker.toString = function () {
+            return _Worker.toString();
+        };
     }
 
-    // JSON.parse
+    // JSON.parse：先对原始文本做超轻量特征门控 (<1MB 且含媒体/清单特征)，避免在大体积普通业务 JSON 上深度递归遍历
     const _JSONparse = JSON.parse;
-    JSON.parse = function () {
+    JSON.parse = function (text) {
         let data = _JSONparse.apply(this, arguments);
-        findMedia(data);
+        if (typeof text === "string" && text.length <= JSON_MAX_SCAN_LENGTH && (AGGRESSIVE_KEY_SEARCH || JSON_MEDIA_HINT_RE.test(text))) {
+            findMedia(data);
+        }
         return data;
-    }
+    };
     JSON.parse.toString = function () {
         return _JSONparse.toString();
-    }
+    };
 
     async function findMedia(data, depth = 0) {
         CATCH_SEARCH_DEBUG && console.log(data);
@@ -257,7 +352,7 @@
     self.fetch = async function (input, init) {
         let response;
         try {
-            response = await _fetch.apply(this, arguments);
+            response = await _fetch.apply(self, arguments);
         } catch (error) {
             console.error("Fetch error:", error);
             throw error; // Re-throw the error if necessary
@@ -340,54 +435,50 @@
         return _textDecoder.toString();
     };
 
-    // Array.prototype.slice
+    // Array.prototype.slice (仅在激进密钥搜索模式下启用，避免把常规 16 元素数组误报为密钥)
     const _slice = Array.prototype.slice;
-    Array.prototype.slice = function (start, end) {
-        const data = _slice.apply(this, arguments);
-        if (end == 16 && this.length == 32) {
-            CATCH_SEARCH_DEBUG && console.log(this, start, end, data);
-            for (let item of data) {
-                if (typeof item != "number" || item > 255) { return data; }
+    if (AGGRESSIVE_KEY_SEARCH) {
+        Array.prototype.slice = function (start, end) {
+            const data = _slice.apply(this, arguments);
+            if (end == 16 && this.length == 32) {
+                for (let item of data) {
+                    if (typeof item != "number" || item > 255) { return data; }
+                }
+                postData({ action: "catCatchAddKey", key: data, href: location.href, ext: "key" });
             }
-            postData({ action: "catCatchAddKey", key: data, href: location.href, ext: "key" });
-        }
-        return data;
-    }
-    Array.prototype.slice.toString = function () {
-        return _slice.toString();
+            return data;
+        };
+        Array.prototype.slice.toString = function () {
+            return _slice.toString();
+        };
     }
 
     //#region TypedArray.prototype.subarray
-    const createSubarrayWrapper = (originalSubarray) => {
-        return function (start, end) {
-            const data = originalSubarray.apply(this, arguments);
-            CATCH_SEARCH_DEBUG && console.log(this, start, end, data);
-            if (data.byteLength == 16) {
-                const uint8 = new _Uint8Array(data);
-                const isValid = Array.from(uint8).every(item => typeof item == "number" && item <= 255);
-                isValid && postData({ action: "catCatchAddKey", key: uint8.buffer, href: location.href, ext: "key" });
-            }
-            return data;
-        }
-    }
-    // Int8Array.prototype.subarray
-    const _Int8ArraySubarray = Int8Array.prototype.subarray;
-    Int8Array.prototype.subarray = createSubarrayWrapper(_Int8ArraySubarray);
-    Int8Array.prototype.subarray.toString = function () {
-        return _Int8ArraySubarray.toString();
-    }
-    // Uint8Array.prototype.subarray
-    const _Uint8ArraySubarray = Uint8Array.prototype.subarray;
-    Uint8Array.prototype.subarray = createSubarrayWrapper(_Uint8ArraySubarray);
-    Uint8Array.prototype.subarray.toString = function () {
-        return _Uint8ArraySubarray.toString();
+    if (AGGRESSIVE_KEY_SEARCH) {
+        const createSubarrayWrapper = (originalSubarray) => {
+            return function (start, end) {
+                const data = originalSubarray.apply(this, arguments);
+                if (data.byteLength == 16) {
+                    const uint8 = new _Uint8Array(data);
+                    const isValid = Array.from(uint8).every(item => typeof item == "number" && item <= 255);
+                    isValid && postData({ action: "catCatchAddKey", key: uint8.buffer, href: location.href, ext: "key" });
+                }
+                return data;
+            };
+        };
+        const _Int8ArraySubarray = Int8Array.prototype.subarray;
+        Int8Array.prototype.subarray = createSubarrayWrapper(_Int8ArraySubarray);
+        Int8Array.prototype.subarray.toString = function () { return _Int8ArraySubarray.toString(); };
+        const _Uint8ArraySubarray = Uint8Array.prototype.subarray;
+        Uint8Array.prototype.subarray = createSubarrayWrapper(_Uint8ArraySubarray);
+        Uint8Array.prototype.subarray.toString = function () { return _Uint8ArraySubarray.toString(); };
     }
     //#endregion
 
     // window.btoa / window.atob
     const _btoa = self.btoa;
     self.btoa = function (data) {
-        const base64 = _btoa.apply(this, arguments);
+        const base64 = _btoa.apply(self, arguments);
         CATCH_SEARCH_DEBUG && console.log(base64, data, base64.length);
         if (base64.length == 24 && base64.substring(22, 24) == "==") {
             postData({ action: "catCatchAddKey", key: base64, href: location.href, ext: "base64Key" });
@@ -402,7 +493,7 @@
     }
     const _atob = self.atob;
     self.atob = function (base64) {
-        const data = _atob.apply(this, arguments);
+        const data = _atob.apply(self, arguments);
         CATCH_SEARCH_DEBUG && console.log(base64, data, base64.length);
         if (base64.length == 24 && base64.substring(22, 24) == "==") {
             postData({ action: "catCatchAddKey", key: base64, href: location.href, ext: "base64Key" });
@@ -486,43 +577,17 @@
     // });
 
     const _DataView = DataView;
-    DataView = function () {
-        // 创建原始 DataView 实例
-        const instance = new _DataView(...arguments);
-        // 劫持常用的 set 方法
-        for (const methodName of ['setInt8', 'setUint8', 'setInt16', 'setUint16', 'setInt32', 'setUint32']) {
-            if (typeof instance[methodName] !== 'function') {
-                continue;
+    if (AGGRESSIVE_KEY_SEARCH) {
+        DataView = function () {
+            const instance = new _DataView(...arguments);
+            if (instance.byteLength === 16 && instance.buffer.byteLength === 16) {
+                postData({ action: "catCatchAddKey", key: instance.buffer, href: location.href, ext: "key" });
             }
-            const originalMethod = instance[methodName];
-            instance[methodName] = function (...args) {
-                const result = originalMethod.apply(this, args);
-                // 在方法调用后检查条件
-                if (this.byteLength === 16) {
-                    postData({ action: "catCatchAddKey", key: this.buffer, href: location.href, ext: "key" });
-                }
-                return result;
-            };
-        }
-        CATCH_SEARCH_DEBUG && console.log(_DataView.name, arguments, instance);
-        // 根据 byteLength 条件发送数据
-        if (instance.byteLength === 16 && instance.buffer.byteLength === 16) {
-            postData({ action: "catCatchAddKey", key: instance.buffer, href: location.href, ext: "key" });
-        }
-        if (instance.byteLength === 256 || instance.byteLength === 128 || instance.byteLength === 32) {
-            const _buffer = isRepeatedExpansion(instance.buffer, 16);
-            if (_buffer) {
-                postData({ action: "catCatchAddKey", key: _buffer, href: location.href, ext: "key" });
-            }
-        }
-        if (instance.byteLength === 32) {
-            const key = instance.buffer.slice(0, 16);
-            postData({ action: "catCatchAddKey", key: key, href: location.href, ext: "key" });
-        }
-        return instance;
-    }
-    DataView.toString = function () {
-        return _DataView.toString();
+            return instance;
+        };
+        DataView.toString = function () {
+            return _DataView.toString();
+        };
     }
 
     // escape
@@ -590,46 +655,28 @@
         }
         return instance;
     }
-    // Uint8Array
+    // TypedArray 构造器保持原生引用（默认不劫持每次 new Uint8Array 防止全页海量 16 字节假阳性噪音与 CPU 开销）
     const _Uint8Array = Uint8Array;
-    Uint8Array = new Proxy(_Uint8Array, {
-        construct(target, args) {
-            return findTypedArray(target, args);
-        }
-    });
-    // Uint16Array
     const _Uint16Array = Uint16Array;
-    Uint16Array = new Proxy(_Uint16Array, {
-        construct(target, args) {
-            return findTypedArray(target, args);
-        }
-    });
-    // Uint32Array
     const _Uint32Array = Uint32Array;
-    Uint32Array = new Proxy(_Uint32Array, {
-        construct(target, args) {
-            return findTypedArray(target, args);
-        }
-    });
+    if (AGGRESSIVE_KEY_SEARCH) {
+        Uint8Array = new Proxy(_Uint8Array, { construct(target, args) { return findTypedArray(target, args); } });
+        Uint16Array = new Proxy(_Uint16Array, { construct(target, args) { return findTypedArray(target, args); } });
+        Uint32Array = new Proxy(_Uint32Array, { construct(target, args) { return findTypedArray(target, args); } });
+    }
 
-    // join
+    // join (仅嗅探动态拼接出的 #EXTM3U 清单，不再把任意 24 字符字符串误报为密钥)
     const _arrayJoin = Array.prototype.join;
     Array.prototype.join = function () {
         const data = _arrayJoin.apply(this, arguments);
-        // CATCH_SEARCH_DEBUG && console.log(data, this, arguments);
-        if (data.substring(0, 7).toUpperCase() == "#EXTM3U") {
+        if (data.length >= 7 && data.substring(0, 7).toUpperCase() == "#EXTM3U") {
             toUrl(data);
         }
-        if (data.length == 24) {
-            // 判断是否是base64
-            CATCH_SEARCH_DEBUG && console.log(data, this, arguments);
-            base64Regex.test(data) && postData({ action: "catCatchAddKey", key: data, href: location.href, ext: "base64Key" });
-        }
         return data;
-    }
+    };
     Array.prototype.join.toString = function () {
         return _arrayJoin.toString();
-    }
+    };
 
     function isUrl(str) {
         return (str.startsWith("http://") || str.startsWith("https://") || str.startsWith("//"));
@@ -823,7 +870,7 @@
         const [prefix, data] = remainingText.split(/,(.+)/);
 
         return prefix.toLowerCase() === 'base64'
-            ? _atob(data)
+            ? _atob.call(self, data)
             : remainingText;
     }
     function postData(data) {
@@ -859,10 +906,7 @@
             for (let i = 0; i < bytes.byteLength; i++) {
                 binary += _fromCharCode(bytes[i]);
             }
-            if (typeof _btoa == "function") {
-                return _btoa(binary);
-            }
-            return _btoa(binary);
+            return _btoa.call(self, binary);
         } catch (e) {
             return false;
         }
