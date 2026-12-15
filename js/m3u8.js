@@ -1956,8 +1956,12 @@ function resolveOutputBaseFileName() {
     const customFilename = $('#customFilename').val().trim();
     if (customFilename) {
         fileName = customFilename;
-    } else if (_fileName) {
+    } else if (_title && _title !== "NULL" && typeof sanitizeCleanFilenameStem === "function") {
+        fileName = sanitizeCleanFilenameStem(_title, 100);
+    } else if (_fileName && (typeof isGenericOrHashMediaName !== "function" || !isGenericOrHashMediaName(_fileName))) {
         fileName = _fileName;
+    } else if (_title && _title !== "NULL") {
+        fileName = stringModify(_title);
     } else {
         fileName = GetFileName(_m3u8Url);
     }

@@ -19,6 +19,43 @@ const offscreenTasks = new Map();
 const offscreenTaskByRequestId = new Map();
 // downloadId -> taskId
 const offscreenTaskByDownloadId = new Map();
+// blobUrl -> taskId (用于匹配 offscreen.html 内 <a download="..."> 原生触发的下载项)
+const offscreenTaskByBlobUrl = new Map();
+// 解决 Chromium 已知缺陷：当浏览器同时安装了其他注册 onDeterminingFilename 的扩展时，
+// chrome.downloads.download({ url: "blob:...", filename }) 的 filename 会被 Chromium 丢弃并回退为 Blob UUID。
+// 通过记录本扩展自身发起下载的目标文件名并在 onDeterminingFilename 中精确 suggest，100% 保证保存为真实视频标题
+const expectedDownloadFilenamesByUrl = new Map();
+const expectedDownloadFilenamesById = new Map();
+
+function rememberExpectedDownloadFilename(url, filename, downloadId = 0) {
+    if (!filename) { return; }
+    const now = Date.now();
+    for (const [k, v] of expectedDownloadFilenamesByUrl) {
+        if (now - v.at > 120000) { expectedDownloadFilenamesByUrl.delete(k); }
+    }
+    for (const [k, v] of expectedDownloadFilenamesById) {
+        if (now - v.at > 120000) { expectedDownloadFilenamesById.delete(k); }
+    }
+    if (url) {
+        expectedDownloadFilenamesByUrl.set(url, { filename, at: now });
+    }
+    if (downloadId) {
+        expectedDownloadFilenamesById.set(downloadId, { filename, at: now });
+    }
+}
+
+if (chrome.downloads?.onDeterminingFilename) {
+    chrome.downloads.onDeterminingFilename.addListener(function (item, suggest) {
+        const byId = expectedDownloadFilenamesById.get(item.id);
+        const byUrl = expectedDownloadFilenamesByUrl.get(item.url) || expectedDownloadFilenamesByUrl.get(item.finalUrl);
+        const desired = byId?.filename || byUrl?.filename;
+        if (desired) {
+            expectedDownloadFilenamesById.delete(item.id);
+            if (item.url) { expectedDownloadFilenamesByUrl.delete(item.url); }
+            suggest({ filename: desired, conflictAction: "uniquify" });
+        }
+    });
+}
 
 function canUseOffscreenRemux() {
     return Boolean(!G.isFirefox && chrome.offscreen && typeof chrome.offscreen.createDocument === "function");
@@ -217,23 +254,13 @@ function broadcastOffscreenState(task) {
 }
 
 function deriveCleanOutputName(rawName, rawTitle, rawUrl, finalExt) {
-    let base = "";
-    if (G.TitleName && rawTitle && rawTitle !== "NULL") {
-        base = templates(G.downFileName, {
-            title: stringModify(rawTitle),
-            ext: finalExt,
-            url: rawUrl || ""
-        });
-    } else if (rawName) {
-        base = rawName;
-    } else if (rawTitle && rawTitle !== "NULL") {
-        base = stringModify(rawTitle);
-    } else {
-        base = getUrlFileName(rawUrl || "video");
-    }
-    base = base.replace(/\.(m3u8|m3u|ts|m4s|mp4|m4a|mkv|webm|aac|mp3)$/i, "");
-    base = filterFileName(base) || "video";
-    return `${base}.${finalExt}`;
+    return buildSmartMediaFilename({
+        title: rawTitle,
+        name: rawName,
+        url: rawUrl,
+        ext: finalExt || "mp4",
+        preferTitle: true
+    });
 }
 
 function findCachedItem(tabId, requestId, url) {
@@ -264,6 +291,9 @@ async function releaseOffscreenTask(taskId, notifyOffscreenCleanup = true) {
     }
     if (task.downloadId) {
         offscreenTaskByDownloadId.delete(task.downloadId);
+    }
+    if (task.blobUrl) {
+        offscreenTaskByBlobUrl.delete(task.blobUrl);
     }
     await removeOffscreenTaskDnrRule(task);
     if (notifyOffscreenCleanup) {
@@ -339,6 +369,18 @@ async function startOffscreenDownloadJob(payload) {
     );
     const headerEntries = buildHeaderEntries(rawHeadersObj, fallbackInitiator, 0);
 
+    // 实时读取当前标签页最新标题（适配 SPA 切集后 document.title 动态更新）
+    let liveTabTitle = "";
+    if (tabId > 0 && chrome.tabs?.get) {
+        try {
+            const tabObj = await chrome.tabs.get(tabId);
+            if (tabObj?.title) { liveTabTitle = tabObj.title; }
+        } catch (_) { /* ignore */ }
+    }
+    const bestTitle = (liveTabTitle && liveTabTitle !== "NULL")
+        ? liveTabTitle
+        : (primaryCached._title || primaryCached.title || primaryInput._title || primaryInput.title || "");
+
     const task = {
         taskId,
         type: resolvedItems.length > 1 ? "merge" : "m3u8",
@@ -352,7 +394,7 @@ async function startOffscreenDownloadJob(payload) {
         headerMode: 0,
         canFlipHeaderMode,
         rawFileName: payload.filename || primaryInput.downFileName || primaryCached.name || "",
-        rawTitle: primaryCached.title || primaryInput.title || "",
+        rawTitle: bestTitle,
         rawUrl: payload.preferredVariantUrl || primaryCached.url,
         saveAs: payload.saveAs !== undefined ? Boolean(payload.saveAs) : Boolean(G.saveAs),
         batch: Boolean(payload.batch),
@@ -450,6 +492,13 @@ async function cancelOffscreenDownloadJob(targetId) {
 
 chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
     if (chrome.runtime.lastError || !Message || !Message.Message) { return; }
+
+    // 供 popup / m3u8.html / downloader.html 注册即将发起下载的目标文件名，防止被其他扩展的 onDeterminingFilename 重置为 Blob UUID
+    if (Message.Message === "registerExpectedDownloadFilename") {
+        rememberExpectedDownloadFilename(Message.url, Message.filename, Message.downloadId || 0);
+        sendResponse({ ok: true });
+        return true;
+    }
 
     // UI (Popup / VideoFloat) 发起静默一键下载或混流
     if (Message.Message === "offscreenStartDownload") {
@@ -572,16 +621,20 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         removeOffscreenTaskDnrRule(task);
 
         const finalName = deriveCleanOutputName(task.rawFileName, task.rawTitle, task.rawUrl, Message.ext || "mp4");
-        const triggerSave = (filename, retried = false) => {
+        const effectiveSaveAs = task.batch ? false : task.saveAs;
+        task.blobUrl = Message.blobUrl;
+
+        const triggerApiSave = (filename, retried = false) => {
+            rememberExpectedDownloadFilename(Message.blobUrl, filename);
             chrome.downloads.download({
                 url: Message.blobUrl,
                 filename,
-                saveAs: task.batch ? false : task.saveAs
+                saveAs: effectiveSaveAs
             }, function (downloadId) {
                 const err = chrome.runtime.lastError;
                 if (!downloadId) {
                     if (!retried && err?.message === "Invalid filename") {
-                        triggerSave(stringModify(filename), true);
+                        triggerApiSave(sanitizeCleanFilenameStem(filename.replace(/\.[^.]+$/, ""), 80) + "." + (Message.ext || "mp4"), true);
                         return;
                     }
                     task.status = "error";
@@ -590,11 +643,13 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
                     releaseOffscreenTask(task.taskId, true);
                     return;
                 }
+                rememberExpectedDownloadFilename(Message.blobUrl, filename, downloadId);
                 task.downloadId = downloadId;
                 offscreenTaskByDownloadId.set(downloadId, task.taskId);
             });
         };
-        triggerSave(finalName, false);
+
+        triggerApiSave(finalName, false);
         return;
     }
 
@@ -624,6 +679,26 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         return;
     }
 });
+
+if (chrome.downloads?.onCreated) {
+    chrome.downloads.onCreated.addListener(function (item) {
+        const matchedTaskId = offscreenTaskByBlobUrl.get(item.url) || offscreenTaskByBlobUrl.get(item.finalUrl);
+        if (!matchedTaskId) { return; }
+        offscreenTaskByBlobUrl.delete(item.url);
+        offscreenTaskByBlobUrl.delete(item.finalUrl);
+        const task = offscreenTasks.get(matchedTaskId);
+        if (!task) { return; }
+        task.downloadId = item.id;
+        offscreenTaskByDownloadId.set(item.id, matchedTaskId);
+        if (item.state === "complete") {
+            task.status = "done";
+            task.phase = "done";
+            task.percent = 100;
+            broadcastOffscreenState(task);
+            releaseOffscreenTask(matchedTaskId, true);
+        }
+    });
+}
 
 chrome.downloads.onChanged.addListener(function (delta) {
     if (!delta.state) { return; }

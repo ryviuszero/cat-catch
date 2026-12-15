@@ -773,36 +773,52 @@
         };
 
         return new Promise((resolve, reject) => {
-            const startDownload = (targetName, retried = false) => {
-                chrome.downloads.download({
-                    url: blobUrl,
-                    filename: targetName,
-                    saveAs: Boolean(saveAs)
-                }, (downloadId) => {
-                    const lastErr = chrome.runtime?.lastError;
-                    if (!downloadId) {
-                        if (!retried && lastErr?.message === "Invalid filename" && typeof sanitizeFilename === "function") {
-                            startDownload(sanitizeFilename(targetName), true);
+            const startApiDownload = (targetName, retried = false) => {
+                const doDownload = () => {
+                    chrome.downloads.download({
+                        url: blobUrl,
+                        filename: targetName,
+                        saveAs: Boolean(saveAs)
+                    }, (downloadId) => {
+                        const lastErr = chrome.runtime?.lastError;
+                        if (!downloadId) {
+                            if (!retried && lastErr?.message === "Invalid filename" && typeof sanitizeFilename === "function") {
+                                startApiDownload(sanitizeFilename(targetName), true);
+                                return;
+                            }
+                            releaseResources();
+                            reject(new Error(lastErr?.message || "chrome.downloads.download failed"));
                             return;
                         }
-                        releaseResources();
-                        reject(new Error(lastErr?.message || "chrome.downloads.download failed"));
-                        return;
-                    }
 
-                    const onChanged = (delta) => {
-                        if (delta.id !== downloadId || !delta.state) { return; }
-                        if (delta.state.current === "complete" || delta.state.current === "interrupted") {
-                            chrome.downloads.onChanged.removeListener(onChanged);
-                            releaseResources();
-                        }
-                    };
-                    chrome.downloads.onChanged.addListener(onChanged);
-                    resolve(downloadId);
-                });
+                        const onChanged = (delta) => {
+                            if (delta.id !== downloadId || !delta.state) { return; }
+                            if (delta.state.current === "complete" || delta.state.current === "interrupted") {
+                                chrome.downloads.onChanged.removeListener(onChanged);
+                                releaseResources();
+                            }
+                        };
+                        chrome.downloads.onChanged.addListener(onChanged);
+                        resolve(downloadId);
+                    });
+                };
+
+                if (targetName && chrome.runtime?.sendMessage) {
+                    try {
+                        chrome.runtime.sendMessage(
+                            { Message: "registerExpectedDownloadFilename", url: blobUrl, filename: targetName },
+                            () => {
+                                void chrome.runtime.lastError;
+                                doDownload();
+                            }
+                        );
+                        return;
+                    } catch (_) { /* ignore */ }
+                }
+                doDownload();
             };
 
-            startDownload(filename, false);
+            startApiDownload(filename, false);
         });
     }
 

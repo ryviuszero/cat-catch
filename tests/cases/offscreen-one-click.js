@@ -308,11 +308,12 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
     })()`);
 
     const longMp4 = await browser.download(filesBeforeLong, 25000);
+    const computedSmartName = await browser.sw.eval(`deriveCleanOutputName('10240_.m3u8', (cacheData[${norefTabId}] || [])[0]?.title, 'http://x/10240_.m3u8', 'mp4')`);
     const longInfo = longMp4 ? await inspectMp4(longMp4) : null;
     c.check(
-        '72 切片长视频 + no-referrer 反盗链 + 302 重定向场景不卡死、不报 403，完整输出 Fast-Start MP4',
-        Boolean(longMp4 && longInfo && longInfo.tracks.includes('video:avc') && longInfo.duration > 140),
-        longInfo
+        '72 切片长视频 + no-referrer 反盗链 + 302 重定向场景不卡死、不报 403，完整输出 Fast-Start MP4 且自动复用视频标题命名',
+        Boolean(longMp4 && longInfo && longInfo.tracks.includes('video:avc') && longInfo.duration > 140 && computedSmartName === 'Course-Lecture-01.mp4'),
+        { longInfo, computedSmartName }
     );
 
     // 5. 验证切片节点拒绝 Referer 返回 403 时，Offscreen 自动翻转剥离 Referer 重试并成功保存 MP4

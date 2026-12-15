@@ -352,6 +352,98 @@ function filterFileName(str, text) {
     return str;
 }
 
+const GENERIC_STREAM_STEM_RE = /^(?:index|playlist|master|chunklist|manifest|video|audio|media|stream|videoplayback|playback|play|hls|dash|prog_index|output|download|file|null)(?:[-_]\d{2,4}p?)?$/i;
+const UUID_OR_HASH_STEM_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|\d+)$/i;
+const WINDOWS_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+/**
+ * 将网页/视频标题清洗为自然可读且兼容 Windows MAX_PATH 的文件名主干（不产生 &colon; 等 HTML 实体，安全截断至 <=100 字符）
+ * @param {String} rawText
+ * @param {Number} maxCodePoints
+ * @returns {String}
+ */
+function sanitizeCleanFilenameStem(rawText, maxCodePoints = 100) {
+    if (!rawText) { return ""; }
+    let s = String(rawText)
+        .replace(/&colon;/gi, " - ")
+        .replace(/&quot;/gi, "'")
+        .replace(/&(lt|gt|vert|quest|ast|sol|bsol);/gi, " ")
+        .replace(/[\u200B-\u200D\uFEFF]/g, "")
+        .replace(/^\(\d+\)\s+/, "")
+        .replace(/:/g, " - ")
+        .replace(/[\\/*?"<>|\x00-\x1f\x7f]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(/^[.\s]+|[.\s]+$/g, "");
+
+    if (!s) { return ""; }
+    const cps = Array.from(s);
+    if (cps.length > maxCodePoints) {
+        s = cps.slice(0, maxCodePoints).join("").replace(/[.\s]+$/g, "");
+    }
+    if (WINDOWS_RESERVED_STEM_RE.test(s)) {
+        s = "_" + s;
+    }
+    return s;
+}
+
+/**
+ * 判断原始 URL 文件名是否为无意义的 UUID / 纯数字 / Hash / 通用流清单名（如 4a203723-... / 63210 / index / playlist）
+ * @param {String} rawName
+ * @returns {Boolean}
+ */
+function isGenericOrHashMediaName(rawName) {
+    if (!rawName) { return true; }
+    const stem = String(rawName).split(/[/\\]/).pop().replace(/\.[a-z0-9]{1,6}$/i, "").trim();
+    if (!stem) { return true; }
+    return UUID_OR_HASH_STEM_RE.test(stem) || GENERIC_STREAM_STEM_RE.test(stem);
+}
+
+/**
+ * 智能生成媒体保存文件名：
+ * - M3U8 / MPD / 双轨混流默认优先复用视频网页标题；
+ * - 直链媒体若原文件名为 UUID / 纯数字 / videoplayback 等无意义串，也自动复用视频网页标题
+ * @param {Object} opts - { title, name, url, ext, preferTitle }
+ * @returns {String}
+ */
+function buildSmartMediaFilename(opts = {}) {
+    const cleanExt = String(opts.ext || "mp4").replace(/^\.+/, "").trim() || "mp4";
+    const rawTitle = (opts.title && opts.title !== "NULL") ? String(opts.title).trim() : "";
+    const rawName = opts.name ? String(opts.name).trim() : "";
+    const rawStem = rawName.replace(/\.(?:m3u8|m3u|mpd|ts|m4s|mp4|m4a|mkv|webm|mov|flv|aac|mp3|ogg|wav)$/i, "");
+
+    if (typeof G !== "undefined" && G.TitleName && rawTitle && G.downFileName) {
+        const rendered = templates(G.downFileName, {
+            title: sanitizeCleanFilenameStem(rawTitle, 100) || "video",
+            ext: cleanExt,
+            url: opts.url || ""
+        });
+        const parts = String(rendered || "")
+            .split(/[/\\]+/)
+            .map(seg => {
+                const withoutExt = seg.replace(new RegExp(`\\.${cleanExt}$`, "i"), "");
+                return sanitizeCleanFilenameStem(withoutExt, 90);
+            })
+            .filter(Boolean);
+        if (parts.length > 0) {
+            return `${parts.join("/")}.${cleanExt}`;
+        }
+    }
+
+    if ((opts.preferTitle || isGenericOrHashMediaName(rawStem)) && rawTitle) {
+        const titleStem = sanitizeCleanFilenameStem(rawTitle, 100);
+        if (titleStem) {
+            return `${titleStem}.${cleanExt}`;
+        }
+    }
+
+    const fallbackStem = sanitizeCleanFilenameStem(
+        rawStem || (opts.url ? getUrlFileName(opts.url).replace(/\.[a-z0-9]{1,6}$/i, "") : ""),
+        100
+    ) || "video";
+    return `${fallbackStem}.${cleanExt}`;
+}
+
 /**
  * 展平嵌套对象的函数
  * @param {Object} obj 参数对象

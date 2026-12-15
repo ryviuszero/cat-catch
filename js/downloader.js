@@ -254,10 +254,15 @@ function start() {
                 });
                 localMergeBlobs.length = 0;
 
-                let baseName = _data[0]?.title || _data[0]?.downFileName || getUrlFileName(_data[0]?.url || "video");
-                baseName = baseName.replace(/\.[a-zA-Z0-9]{1,5}$/, "");
-                baseName = stringModify(baseName) || "video";
-                const outFileName = `${baseName}.${merged.ext}`;
+                const outFileName = typeof buildSmartMediaFilename === "function"
+                    ? buildSmartMediaFilename({
+                        title: _data[0]?._title || _data[0]?.title,
+                        name: _data[0]?.downFileName || _data[0]?.name,
+                        url: _data[0]?.url,
+                        ext: merged.ext,
+                        preferTitle: true
+                    })
+                    : `${stringModify((_data[0]?.title || "video").replace(/\.[a-zA-Z0-9]{1,5}$/, "")) || "video"}.${merged.ext}`;
 
                 itemDOM.forEach(($dom) => $dom.downFileProgress(i18n.saving));
                 const downloadId = await CatCatchRemuxer.downloadBlobAndCleanup({

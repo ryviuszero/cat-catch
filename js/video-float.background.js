@@ -197,12 +197,13 @@ function videoFloatData(info) {
     data.parsing = videoFloatParsing(data);
     Object.defineProperty(data, "downFileName", {
         get() {
-            let downFileName = G.TitleName ? templates(G.downFileName, data) : data.name;
-            downFileName = filterFileName(downFileName);
-            if (isEmpty(downFileName)) {
-                downFileName = data.name;
-            }
-            return downFileName;
+            return buildSmartMediaFilename({
+                title: data._title || data.title,
+                name: data.name,
+                url: data.url,
+                ext: data.ext || "mp4",
+                preferTitle: Boolean(data.parsing == "m3u8" || data.parsing == "mpd" || data.ump)
+            });
         },
         configurable: true
     });
@@ -297,7 +298,11 @@ function videoFloatDownload(data, tabId, batch = false) {
         openParser(data, batch ? { autoDown: true, autoClose: true } : { autoDown: true });
         return { ok: true, message: i18n.hasSent };
     }
-    const options = { url: data.url, filename: data.downFileName };
+    const targetDirectName = data.downFileName;
+    if (typeof rememberExpectedDownloadFilename === "function") {
+        rememberExpectedDownloadFilename(data.url, targetDirectName);
+    }
+    const options = { url: data.url, filename: targetDirectName };
     if (!batch) { options.saveAs = G.saveAs; }
     if (data.method == "POST") { options.method = "POST"; }
     chrome.downloads.download(options, function (id) {

@@ -74,12 +74,13 @@ function AddMedia(data, currentTab = true) {
   //添加下载文件名
   Object.defineProperty(data, "downFileName", {
     get() {
-      let downFileName = G.TitleName ? templates(G.downFileName, data) : data.name;
-      downFileName = filterFileName(downFileName);
-      if (isEmpty(downFileName)) {
-        downFileName = data.name;
-      }
-      return downFileName;
+      return buildSmartMediaFilename({
+        title: data._title || data.title,
+        name: data.name,
+        url: data.url,
+        ext: data.ext || "mp4",
+        preferTitle: Boolean(data.parsing == "m3u8" || data.parsing == "mpd" || data.ump)
+      });
     },
     configurable: true
   });
@@ -393,13 +394,17 @@ function AddMedia(data, currentTab = true) {
       openParser(data, { autoDown: true });
       return false;
     }
-    chrome.downloads.download({
-      url: data.url,
-      filename: data.downFileName,
-      saveAs: G.saveAs,
-      // 嗅探到的是 POST 请求 使用相同的方法下载
-      ...(data.method == "POST" ? { method: "POST" } : {})
-    }, function (id) { downData[id] = data; });
+    const targetDirectName = data.downFileName;
+    chrome.runtime.sendMessage({ Message: "registerExpectedDownloadFilename", url: data.url, filename: targetDirectName }, function () {
+      void chrome.runtime.lastError;
+      chrome.downloads.download({
+        url: data.url,
+        filename: targetDirectName,
+        saveAs: G.saveAs,
+        // 嗅探到的是 POST 请求 使用相同的方法下载
+        ...(data.method == "POST" ? { method: "POST" } : {})
+      }, function (id) { downData[id] = data; });
+    });
     return false;
   });
   // 调用

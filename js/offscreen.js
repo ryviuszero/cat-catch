@@ -897,6 +897,22 @@
             return true;
         }
 
+        if (Message.Message === "offscreenTriggerAnchorSave") {
+            try {
+                const a = document.createElement("a");
+                a.href = Message.blobUrl;
+                a.download = Message.filename || "video.mp4";
+                a.style.display = "none";
+                (document.body || document.documentElement).appendChild(a);
+                a.click();
+                a.remove();
+                sendResponse({ ok: true });
+            } catch (e) {
+                sendResponse({ ok: false, error: String(e) });
+            }
+            return true;
+        }
+
         if (Message.Message === "offscreenCancelTask") {
             const ctx = activeTasks.get(Message.taskId);
             activeTasks.delete(Message.taskId);
