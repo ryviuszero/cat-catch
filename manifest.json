@@ -33,7 +33,8 @@
     "declarativeNetRequest",
     "scripting",
     "sidePanel",
-    "contextMenus"
+    "contextMenus",
+    "offscreen"
   ],
   "optional_permissions": [
     "clipboardRead"

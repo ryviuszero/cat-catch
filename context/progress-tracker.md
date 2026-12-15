@@ -2,11 +2,11 @@
 
 ## Current phase and goal
 
-Implementation — Completed Unit 01 (local `Mediabunny` + `OPFS` streaming MP4 remuxing, dual-track audio/video merging, `WebCrypto` AES-128 decryption, and sliding-window downloader backpressure) on branch `feat/local-mp4-pipeline`. Ready for Unit 02.
+Implementation — Executing Unit 03 (Master/Media M3U8 topology folding, `#EXTINF` zero-traffic duration badges, `<20s` short-clip drawer, and DOM `<video>` cover thumbnails in `popup.html` and `video-float.js`).
 
 ## Active unit
 
-None.
+[Unit 03: M3U8 Topology Folding, Duration Denoising, and Video Thumbnails](specs/03-hls-topology-and-thumbnails.md)
 
 <!-- When work starts, replace None with a link to the governing brief for that task. -->
 [Spec index: planned, in progress, and completed](specs/00-build-plan.md)
@@ -28,4 +28,4 @@ Proceed to [Unit 02: Offscreen Background One-Click MP4 Save](specs/02-offscreen
 
 ## Last meaningful outcome
 
-Completed [Unit 01](specs/01-local-remux-and-webcrypto.md) on `feat/local-mp4-pipeline`: vendored `lib/mediabunny.min.js` (`v1.66.7`), implemented OPFS + `Mediabunny` streaming remux & dual-track merge in `js/remuxer.js`, upgraded `lib/m3u8-decrypt.js` to `WebCrypto` `AES-CBC`, added sliding-window backpressure in `js/m3u8.downloader.js`, wired `m3u8.js` and `downloader.js`, and passed `npx eslint@10 .` + all 5 active Chrome E2E suites (`local-mp4-remux` 14/14, `multi-video` 8/8, `service-worker` 6/6, `signed-url` 2/2, `stream-save` 7/7).
+Completed [Unit 02](specs/02-offscreen-one-click-save.md): built singleton `chrome.offscreen` media worker (`offscreen.html` + `js/offscreen.js` + `js/offscreen.background.js`) with Master M3U8 highest-quality auto-selection, split audio pairing, isolated DNR header rules, and live progress/cancel in `popup.html` & `video-float.js` (`tests/cases/offscreen-one-click.js` 9/9 PASS).

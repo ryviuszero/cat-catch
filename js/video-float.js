@@ -55,6 +55,7 @@
     let failures = 0;   // 连续获取资源列表失败的次数
     let frame = 0;
     const floats = new Map();           // video => 浮窗
+    const activeOffscreen = new Map();  // requestId => state
     const startTimes = new WeakMap();   // 媒体元素 => 开始加载的时间 数组
     const dismissed = new WeakSet();    // 被手动关闭浮窗的 video
     const activated = new WeakSet();    // 播放过的 页面里看不见的音频
@@ -181,6 +182,14 @@
         .panel-heading {
             display: flex; flex-direction: row; align-items: center; padding: 5px;
             background-color: var(--background-color-two); cursor: pointer;
+        }
+        .panel-heading.offscreen-active {
+            background-image: linear-gradient(to right, rgb(26 115 232 / 18%) var(--offscreen-pct, 0%), transparent var(--offscreen-pct, 0%));
+        }
+        .offscreen-status {
+            flex: none; margin-right: 4px; padding: 1px 4px; border-radius: 3px;
+            font-size: 11px; font-weight: bold; font-variant-numeric: tabular-nums;
+            color: var(--text2-color); background: rgb(26 115 232 / 12%); white-space: nowrap;
         }
         .name { flex: auto; min-width: 0; margin-right: 3px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--text-color); }
         .bold { font-weight: bold; }
@@ -407,6 +416,13 @@
             }
             list = result.enable ? result.data : [];
             total = result.enable ? result.total : 0;
+            activeOffscreen.clear();
+            if (Array.isArray(result.tasks)) {
+                for (const st of result.tasks) {
+                    const ids = Array.isArray(st.relatedRequestIds) && st.relatedRequestIds.length ? st.relatedRequestIds : [st.requestId];
+                    for (const rid of ids) { activeOffscreen.set(String(rid), st); }
+                }
+            }
             for (const item of list) {
                 // 页面内解码得到的轨道 地址随接收进度更新 用 requestId 标识 已有的行才不会被重建
                 item.key = item.capture ? item.requestId : item.requestId + "\n" + item.url;
@@ -910,6 +926,10 @@
         const name = h("span", item.parsing || item.isRegex ? "name bold" : "name", item.name);
         name.title = item.name;
         heading.appendChild(name);
+        row.heading = heading;
+        row.progressBadge = h("span", "offscreen-status");
+        row.progressBadge.style.display = "none";
+        heading.appendChild(row.progressBadge);
         const size = sizeText(item);
         if (size || item.capture) {
             row.size = h("span", "size", size);
@@ -923,6 +943,7 @@
                 typeof onClick == "function" ? onClick() : action(float, onClick, [row.item]);
             });
             parent.appendChild(el);
+            return el;
         };
         add(heading, "copy", i18n("copy"), "copy");
         item.parsing && add(heading, "parsing", i18n("parser"), "parse");
@@ -930,7 +951,17 @@
         item.isPlay && add(heading, "play", i18n("preview"), function () {
             options.player ? action(float, "play", [row.item]) : toggle(true, true);
         });
-        add(heading, "download", i18n("download"), "download");
+        row.downloadBtn = add(heading, "download", i18n("download"), function () {
+            const runningState = activeOffscreen.get(String(row.item.requestId));
+            if (runningState && (runningState.status == "running" || runningState.status == "merging" || runningState.status == "saving")) {
+                action(float, "cancelOffscreen", [row.item], { taskId: runningState.taskId });
+                return;
+            }
+            action(float, "download", [row.item], {
+                preferredVariantUrl: row.item._selectedVariantUrl || undefined,
+                preferredAudioUrl: row.item._selectedAudioUrl || undefined
+            });
+        });
         // 页面内解码得到的轨道 一键和同一个视频的另一条轨道 (视频 + 音频) 在线合并
         item.capture && add(heading, "send2ffmpeg", i18n("onlineMerge"), function () {
             const audio = isAudio(row.item);
@@ -1040,8 +1071,38 @@
         if (!capture || capture.complete || !capture.total) { return size; }
         return `${size} ${Math.floor(capture.received / capture.total * 100)}%`;
     }
-    // 页面内解码得到的轨道 大小和地址随接收进度变化 更新已有的行
+    // 页面内解码得到的轨道 大小和地址随接收进度变化 更新已有的行 同时同步 Offscreen 下载进度
+    function applyRowOffscreenState(row) {
+        if (!row || !row.heading || !row.progressBadge || !row.downloadBtn) { return; }
+        const st = activeOffscreen.get(String(row.item.requestId));
+        if (st && (st.status == "running" || st.status == "merging" || st.status == "saving")) {
+            const pct = clamp(Number(st.percent) || 0, 0, 100);
+            row.heading.classList.add("offscreen-active");
+            row.heading.style.setProperty("--offscreen-pct", `${pct}%`);
+            const sizePart = st.downloadedBytes > 1024 ? ` · ${byteToSize(st.downloadedBytes)}` : "";
+            row.progressBadge.textContent = st.status == "merging"
+                ? i18n("merging")
+                : (st.status == "saving" ? i18n("saving") : `${pct}%${sizePart}`);
+            row.progressBadge.style.display = "";
+            setIcon(row.downloadBtn, "stop", i18n("stopDownload"));
+        } else {
+            row.heading.classList.remove("offscreen-active");
+            row.heading.style.setProperty("--offscreen-pct", "0%");
+            setIcon(row.downloadBtn, "download", i18n("download"));
+            if (st && st.status == "done") {
+                row.progressBadge.textContent = "MP4 ✓";
+                row.progressBadge.style.display = "";
+            } else if (st && st.status == "error") {
+                row.progressBadge.textContent = i18n("downloadFailed");
+                row.progressBadge.style.display = "";
+            } else {
+                row.progressBadge.style.display = "none";
+                row.progressBadge.textContent = "";
+            }
+        }
+    }
     function refreshRow(row) {
+        applyRowOffscreenState(row);
         const item = row.item;
         if (!item.capture) { return; }
         if (row.size) {
@@ -1546,12 +1607,42 @@
                 requestData(300);
             }
         });
-        // 后台通知资源列表有变化
+        // 后台通知资源列表有变化 或 后台静默下载混流进度更新
         chrome.runtime.onMessage.addListener(function (Message) {
-            if (Message && Message.Message == "videoFloatUpdate" && running) {
+            if (!Message || !running) { return; }
+            if (Message.Message == "videoFloatUpdate") {
                 stale = true;
                 failures = 0;
                 requestData(300);
+                return;
+            }
+            if (Message.Message == "offscreenProgress" && Message.state) {
+                const st = Message.state;
+                const ids = Array.isArray(st.relatedRequestIds) && st.relatedRequestIds.length ? st.relatedRequestIds : [st.requestId];
+                for (const rid of ids) {
+                    const key = String(rid);
+                    if (st.status == "canceled") {
+                        activeOffscreen.delete(key);
+                    } else {
+                        activeOffscreen.set(key, st);
+                        if (st.status == "done") {
+                            setTimeout(function () {
+                                if (activeOffscreen.get(key) === st) {
+                                    activeOffscreen.delete(key);
+                                    for (const float of floats.values()) {
+                                        float.rows.forEach(applyRowOffscreenState);
+                                    }
+                                }
+                            }, 2500);
+                        }
+                    }
+                }
+                for (const float of floats.values()) {
+                    float.rows.forEach(applyRowOffscreenState);
+                    if (st.status == "error" && st.error) {
+                        tip(float, st.error);
+                    }
+                }
             }
         });
     } catch (e) { return; }

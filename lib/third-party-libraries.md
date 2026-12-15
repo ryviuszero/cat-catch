@@ -69,3 +69,10 @@ License: MPL-2.0 license
 Version: 1.66.7
 Download:
 `npm pack mediabunny@1.66.7` -> `dist/bundles/mediabunny.min.cjs` -> `lib/mediabunny.min.js`
+
+lib/m3u8-parser.min.js
+Source: https://github.com/videojs/m3u8-parser
+License: Apache-2.0 license
+Version: 7.2.1
+Download:
+`npm pack m3u8-parser@7.2.1` -> `dist/m3u8-parser.min.js` -> `lib/m3u8-parser.min.js`

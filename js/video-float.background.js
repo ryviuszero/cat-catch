@@ -16,8 +16,8 @@ const VIDEO_FLOAT_ICONS = [
     // 媒体控制
     "pause.svg", "volume.svg", "mute.svg", "loop.svg", "speed.svg", "screenshot.svg", "pip.svg", "fullscreen.svg",
     "pause-dark.svg", "volume-dark.svg", "mute-dark.svg", "loop-dark.svg", "speed-dark.svg", "screenshot-dark.svg", "pip-dark.svg", "fullscreen-dark.svg",
-    // 二维码 MQTT
-    "qrcode.png", "qrcode-dark.png", "mqtt.svg", "mqtt-dark.svg"
+    // 二维码 MQTT 停止
+    "qrcode.png", "qrcode-dark.png", "mqtt.svg", "mqtt-dark.svg", "stop.svg", "stop-dark.svg"
 ];
 // 浮窗按需注入的库
 const VIDEO_FLOAT_LIBS = {
@@ -102,6 +102,14 @@ function videoFloatGetData(sender) {
     // 媒体控制的倍速 和 popup 共用
     result.playbackRate = G.playbackRate;
     const tabId = sender.tab?.id;
+    result.tasks = [];
+    if (tabId && typeof offscreenTasks !== "undefined") {
+        for (const t of offscreenTasks.values()) {
+            if (t.tabId === tabId) {
+                result.tasks.push(serializeTaskState(t));
+            }
+        }
+    }
     if (!result.enable || !tabId || !Array.isArray(cacheData[tabId])) { return result; }
     const frameId = sender.frameId ?? 0;
     // 没有frame信息的资源 归属主框架
@@ -262,6 +270,17 @@ function videoFloatDownload(data, tabId, batch = false) {
         return videoFloatProtocol(url, tabId);
     }
     if (G.m3u8AutoDown && data.parsing == "m3u8") {
+        if (typeof canUseOffscreenRemux === "function" && canUseOffscreenRemux()) {
+            startOffscreenDownloadJob({
+                tabId: tabId,
+                data: data,
+                filename: data.downFileName,
+                preferredVariantUrl: data._selectedVariantUrl || null,
+                preferredAudioUrl: data._selectedAudioUrl || null,
+                batch: batch
+            });
+            return { ok: true, offscreen: true, message: i18n.videoFloatDownloadStarted };
+        }
         openParser(data, batch ? { autoDown: true, autoClose: true } : { autoDown: true });
         return { ok: true, message: i18n.hasSent };
     }
@@ -323,8 +342,19 @@ function videoFloatAction(Message, sender, sendResponse) {
             return;
         // 下载
         case "download":
+            if (Message.preferredVariantUrl) { data._selectedVariantUrl = Message.preferredVariantUrl; }
+            if (Message.preferredAudioUrl) { data._selectedAudioUrl = Message.preferredAudioUrl; }
             sendResponse(videoFloatDownload(data, tabId));
             return;
+        // 取消正在运行的后台 Offscreen 静默混流任务
+        case "cancelOffscreen":
+            if (typeof cancelOffscreenDownloadJob === "function") {
+                cancelOffscreenDownloadJob(Message.taskId || data.requestId).then(function (res) {
+                    sendResponse({ ok: Boolean(res?.ok), message: i18n.stopDownload });
+                });
+                return;
+            }
+            break;
         // 下载选中的资源
         case "downloadAll":
             if (G.enableAria2Rpc) {
@@ -337,9 +367,18 @@ function videoFloatAction(Message, sender, sendResponse) {
             });
             sendResponse({ ok: true, message: i18n.videoFloatDownloadStarted });
             return;
-        // 在线合并
+        // 在线合并（优先使用本地 Offscreen 静默无损混流）
         case "merge":
             if (list.length != 2) { break; }
+            if (typeof canUseOffscreenRemux === "function" && canUseOffscreenRemux()) {
+                startOffscreenDownloadJob({
+                    tabId: tabId,
+                    items: list,
+                    filename: list[0].downFileName
+                });
+                sendResponse({ ok: true, offscreen: true, message: i18n.videoFloatDownloadStarted });
+                return;
+            }
             if (list.every(item => item.parsing == "m3u8")) {
                 const taskId = Date.parse(new Date());
                 list.forEach(function (item, index) {

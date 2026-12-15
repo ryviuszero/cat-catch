@@ -1,0 +1,544 @@
+/**
+ * Offscreen 静默一键下载与混流协调器 (Service Worker 端)
+ * - 单例管理 offscreen.html 生命周期（并发锁保护 + 空闲 30 秒自动销毁释放内存）
+ * - 为 Offscreen 请求动态挂载隔离命名空间 (300_000+) 的 declarativeNetRequest 请求头规则
+ * - 实时广播下载/混流进度给 popup.html 与页面内 video-float.js，支持随时取消及直播流自动回退解析器
+ */
+const OFFSCREEN_URL = "offscreen.html";
+const OFFSCREEN_IDLE_CLOSE_MS = 30 * 1000;
+const OFFSCREEN_RULE_BASE = 300000;
+const OFFSCREEN_RULE_SPAN = 500000;
+
+let offscreenCreatingPromise = null;
+let offscreenIdleTimer = null;
+let offscreenRuleSeq = 0;
+
+// taskId -> TaskRecord
+const offscreenTasks = new Map();
+// requestId -> taskId (便于 UI 按资源行查询与取消正在运行的任务)
+const offscreenTaskByRequestId = new Map();
+// downloadId -> taskId
+const offscreenTaskByDownloadId = new Map();
+
+function canUseOffscreenRemux() {
+    return Boolean(!G.isFirefox && chrome.offscreen && typeof chrome.offscreen.createDocument === "function");
+}
+
+function clearOffscreenIdleTimer() {
+    if (offscreenIdleTimer) {
+        clearTimeout(offscreenIdleTimer);
+        offscreenIdleTimer = null;
+    }
+}
+
+function scheduleOffscreenIdleClose() {
+    clearOffscreenIdleTimer();
+    if (offscreenTasks.size > 0 || !canUseOffscreenRemux()) {
+        return;
+    }
+    offscreenIdleTimer = setTimeout(async () => {
+        offscreenIdleTimer = null;
+        if (offscreenTasks.size > 0) { return; }
+        try {
+            await chrome.offscreen.closeDocument();
+        } catch (_) {
+            // 文档已关闭时忽略
+        }
+    }, OFFSCREEN_IDLE_CLOSE_MS);
+}
+
+async function hasOffscreenDocument() {
+    const fullUrl = chrome.runtime.getURL(OFFSCREEN_URL);
+    if (typeof chrome.runtime.getContexts === "function") {
+        const contexts = await chrome.runtime.getContexts({
+            contextTypes: ["OFFSCREEN_DOCUMENT"],
+            documentUrls: [fullUrl]
+        });
+        return contexts.length > 0;
+    }
+    if (typeof globalThis.clients?.matchAll === "function") {
+        const matched = await globalThis.clients.matchAll();
+        return matched.some(c => c.url === fullUrl);
+    }
+    return false;
+}
+
+async function ensureOffscreenDocument() {
+    clearOffscreenIdleTimer();
+    if (await hasOffscreenDocument()) {
+        return;
+    }
+    if (offscreenCreatingPromise) {
+        await offscreenCreatingPromise;
+        return;
+    }
+    offscreenCreatingPromise = chrome.offscreen.createDocument({
+        url: OFFSCREEN_URL,
+        reasons: ["BLOBS", "WORKERS"],
+        justification: "Background HLS decryption and local Mediabunny MP4 remuxing without opening foreground tabs"
+    }).finally(() => {
+        offscreenCreatingPromise = null;
+    });
+    await offscreenCreatingPromise;
+}
+
+function buildHeaderEntries(rawHeaders, cookie, fallbackInitiator) {
+    const map = new Map();
+    if (rawHeaders && typeof rawHeaders === "object") {
+        for (const [k, v] of Object.entries(rawHeaders)) {
+            if (!k || v === undefined || v === null || v === "") { continue; }
+            map.set(k.toLowerCase(), { header: k, operation: "set", value: String(v) });
+        }
+    }
+    if (cookie) {
+        map.set("cookie", { header: "Cookie", operation: "set", value: String(cookie) });
+    }
+    if (!map.has("referer") && fallbackInitiator && /^https?:\/\//i.test(fallbackInitiator)) {
+        map.set("referer", { header: "Referer", operation: "set", value: fallbackInitiator });
+        if (!map.has("origin")) {
+            try {
+                map.set("origin", { header: "Origin", operation: "set", value: new URL(fallbackInitiator).origin });
+            } catch (_) { /* ignore */ }
+        }
+    }
+    return Array.from(map.values());
+}
+
+async function syncOffscreenTaskDnrRule(task) {
+    if (!task.headerEntries.length || !task.hosts.size || !chrome.declarativeNetRequest) {
+        return;
+    }
+    if (!task.ruleId) {
+        offscreenRuleSeq = (offscreenRuleSeq + 1) % OFFSCREEN_RULE_SPAN;
+        task.ruleId = OFFSCREEN_RULE_BASE + offscreenRuleSeq + 1;
+    }
+    const rule = {
+        id: task.ruleId,
+        priority: 100,
+        action: {
+            type: "modifyHeaders",
+            requestHeaders: task.headerEntries
+        },
+        condition: {
+            initiatorDomains: [chrome.runtime.id],
+            tabIds: [-1],
+            requestDomains: Array.from(task.hosts),
+            resourceTypes: ["xmlhttprequest", "media", "other"]
+        }
+    };
+    try {
+        await chrome.declarativeNetRequest.updateSessionRules({
+            removeRuleIds: [task.ruleId],
+            addRules: [rule]
+        });
+    } catch (e) {
+        console.log("Offscreen DNR update error:", e);
+    }
+}
+
+async function removeOffscreenTaskDnrRule(task) {
+    if (!task || !task.ruleId || !chrome.declarativeNetRequest) { return; }
+    const id = task.ruleId;
+    task.ruleId = 0;
+    try {
+        await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [id] });
+    } catch (_) { /* ignore */ }
+}
+
+function serializeTaskState(task) {
+    return {
+        taskId: task.taskId,
+        requestId: task.requestId,
+        relatedRequestIds: task.relatedRequestIds,
+        tabId: task.tabId,
+        status: task.status,       // "running" | "merging" | "saving" | "done" | "canceled" | "error"
+        phase: task.phase,
+        percent: task.percent,
+        downloadedBytes: task.downloadedBytes,
+        current: task.current,
+        total: task.total,
+        error: task.error || ""
+    };
+}
+
+function broadcastOffscreenState(task) {
+    const state = serializeTaskState(task);
+    chrome.runtime.sendMessage({ Message: "offscreenProgress", state }, function () {
+        void chrome.runtime.lastError;
+    });
+    if (task.tabId && task.tabId > 0) {
+        chrome.tabs.sendMessage(task.tabId, { Message: "offscreenProgress", state }, function () {
+            void chrome.runtime.lastError;
+        });
+    }
+}
+
+function deriveCleanOutputName(rawName, rawTitle, rawUrl, finalExt) {
+    let base = "";
+    if (G.TitleName && rawTitle && rawTitle !== "NULL") {
+        base = templates(G.downFileName, {
+            title: stringModify(rawTitle),
+            ext: finalExt,
+            url: rawUrl || ""
+        });
+    } else if (rawName) {
+        base = rawName;
+    } else if (rawTitle && rawTitle !== "NULL") {
+        base = stringModify(rawTitle);
+    } else {
+        base = getUrlFileName(rawUrl || "video");
+    }
+    base = base.replace(/\.(m3u8|m3u|ts|m4s|mp4|m4a|mkv|webm|aac|mp3)$/i, "");
+    base = filterFileName(base) || "video";
+    return `${base}.${finalExt}`;
+}
+
+function findCachedItem(tabId, requestId, url) {
+    const pools = [];
+    if (tabId && Array.isArray(cacheData[tabId])) {
+        pools.push(cacheData[tabId]);
+    }
+    for (const k in cacheData) {
+        if (Array.isArray(cacheData[k]) && Number(k) !== tabId) {
+            pools.push(cacheData[k]);
+        }
+    }
+    for (const list of pools) {
+        const hit = list.find(it => it.requestId == requestId || (url && it.url === url));
+        if (hit) { return hit; }
+    }
+    return null;
+}
+
+async function releaseOffscreenTask(taskId, notifyOffscreenCleanup = true) {
+    const task = offscreenTasks.get(taskId);
+    if (!task) { return; }
+    offscreenTasks.delete(taskId);
+    for (const rid of task.relatedRequestIds) {
+        if (offscreenTaskByRequestId.get(rid) === taskId) {
+            offscreenTaskByRequestId.delete(rid);
+        }
+    }
+    if (task.downloadId) {
+        offscreenTaskByDownloadId.delete(task.downloadId);
+    }
+    await removeOffscreenTaskDnrRule(task);
+    if (notifyOffscreenCleanup) {
+        chrome.runtime.sendMessage({ Message: "offscreenCleanupTask", taskId }, function () {
+            void chrome.runtime.lastError;
+        });
+    }
+    scheduleOffscreenIdleClose();
+}
+
+/**
+ * 启动单条 M3U8（含 Master M3U8）或双轨资源的后台静默一键下载与混流
+ */
+async function startOffscreenDownloadJob(payload) {
+    const items = Array.isArray(payload.items) && payload.items.length
+        ? payload.items
+        : [payload.data || payload];
+    const primaryInput = items[0];
+    if (!primaryInput) {
+        return { ok: false, error: "Empty download payload" };
+    }
+
+    const tabId = Number(payload.tabId || primaryInput.tabId || G.tabId) || -1;
+    const primaryCached = findCachedItem(tabId, primaryInput.requestId, primaryInput.url) || primaryInput;
+    const primaryReqId = String(primaryCached.requestId || primaryInput.requestId || Date.now());
+
+    // 若同一资源已经在后台下载中，避免重复启动任务
+    const existingTaskId = offscreenTaskByRequestId.get(primaryReqId);
+    if (existingTaskId && offscreenTasks.has(existingTaskId)) {
+        const existing = offscreenTasks.get(existingTaskId);
+        return { ok: true, alreadyRunning: true, taskId: existingTaskId, state: serializeTaskState(existing) };
+    }
+
+    if (!canUseOffscreenRemux()) {
+        if (items.length === 1) {
+            G.tabId = tabId > 0 ? tabId : G.tabId;
+            openParser(primaryCached, { autoDown: true, autoClose: true });
+            return { ok: true, fallbackParser: true };
+        }
+        return { ok: false, fallbackRequired: true };
+    }
+
+    const resolvedItems = items.map(it => findCachedItem(tabId, it.requestId, it.url) || it);
+    const taskId = `off_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const relatedRequestIds = resolvedItems.map(it => String(it.requestId || "")).filter(Boolean);
+    if (!relatedRequestIds.includes(primaryReqId)) {
+        relatedRequestIds.unshift(primaryReqId);
+    }
+
+    const hosts = new Set();
+    for (const it of resolvedItems) {
+        try {
+            const u = new URL(it.url);
+            if (u.protocol === "http:" || u.protocol === "https:") {
+                hosts.add(u.hostname);
+            }
+        } catch (_) { /* ignore */ }
+    }
+    if (payload.preferredVariantUrl) {
+        try { hosts.add(new URL(payload.preferredVariantUrl).hostname); } catch (_) { /* ignore */ }
+    }
+    if (payload.preferredAudioUrl) {
+        try { hosts.add(new URL(payload.preferredAudioUrl).hostname); } catch (_) { /* ignore */ }
+    }
+
+    const headerEntries = buildHeaderEntries(
+        primaryCached.requestHeaders,
+        primaryCached.cookie,
+        primaryCached.initiator || primaryCached.webUrl
+    );
+
+    const task = {
+        taskId,
+        type: resolvedItems.length > 1 ? "merge" : "m3u8",
+        tabId,
+        requestId: primaryReqId,
+        relatedRequestIds,
+        primaryData: primaryCached,
+        rawFileName: payload.filename || primaryInput.downFileName || primaryCached.name || "",
+        rawTitle: primaryCached.title || primaryInput.title || "",
+        rawUrl: payload.preferredVariantUrl || primaryCached.url,
+        saveAs: payload.saveAs !== undefined ? Boolean(payload.saveAs) : Boolean(G.saveAs),
+        batch: Boolean(payload.batch),
+        hosts,
+        headerEntries,
+        ruleId: 0,
+        downloadId: 0,
+        status: "running",
+        phase: "parsing",
+        percent: 0,
+        downloadedBytes: 0,
+        current: 0,
+        total: 0,
+        error: ""
+    };
+
+    offscreenTasks.set(taskId, task);
+    for (const rid of relatedRequestIds) {
+        offscreenTaskByRequestId.set(rid, taskId);
+    }
+
+    broadcastOffscreenState(task);
+
+    try {
+        await syncOffscreenTaskDnrRule(task);
+        await ensureOffscreenDocument();
+
+        if (task.type === "merge") {
+            chrome.runtime.sendMessage({
+                Message: "offscreenRunTask",
+                taskId,
+                type: "merge",
+                onlyAudio: Boolean(payload.onlyAudio || G.M3u8OnlyAudio),
+                items: resolvedItems.map(it => ({
+                    url: it.url,
+                    mime: it.ump?.mime || it.type || "",
+                    isM3u8: isM3U8(it),
+                    manifestText: it._m3u8Content || null
+                }))
+            }, function () {
+                void chrome.runtime.lastError;
+            });
+        } else {
+            chrome.runtime.sendMessage({
+                Message: "offscreenRunTask",
+                taskId,
+                type: "m3u8",
+                url: primaryCached.url,
+                manifestText: primaryCached._m3u8Content || null,
+                preferredVariantUrl: payload.preferredVariantUrl || null,
+                preferredAudioUrl: payload.preferredAudioUrl || null,
+                thread: Number(G.M3u8Thread) || 6,
+                onlyAudio: Boolean(payload.onlyAudio || G.M3u8OnlyAudio)
+            }, function () {
+                void chrome.runtime.lastError;
+            });
+        }
+
+        return { ok: true, taskId, state: serializeTaskState(task) };
+    } catch (err) {
+        task.status = "error";
+        task.error = String(err?.message || err);
+        broadcastOffscreenState(task);
+        await releaseOffscreenTask(taskId, false);
+        return { ok: false, error: task.error };
+    }
+}
+
+async function cancelOffscreenDownloadJob(targetId) {
+    let taskId = offscreenTasks.has(targetId) ? targetId : offscreenTaskByRequestId.get(String(targetId));
+    if (!taskId || !offscreenTasks.has(taskId)) {
+        return { ok: false };
+    }
+    const task = offscreenTasks.get(taskId);
+    task.status = "canceled";
+    task.phase = "canceled";
+    broadcastOffscreenState(task);
+
+    if (task.downloadId) {
+        try { chrome.downloads.cancel(task.downloadId); } catch (_) { /* ignore */ }
+    }
+    chrome.runtime.sendMessage({ Message: "offscreenCancelTask", taskId }, function () {
+        void chrome.runtime.lastError;
+    });
+    await releaseOffscreenTask(taskId, false);
+    return { ok: true };
+}
+
+chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
+    if (chrome.runtime.lastError || !Message || !Message.Message) { return; }
+
+    // UI (Popup / VideoFloat) 发起静默一键下载或混流
+    if (Message.Message === "offscreenStartDownload") {
+        const payload = { ...Message, tabId: Message.tabId ?? sender.tab?.id ?? G.tabId };
+        startOffscreenDownloadJob(payload).then(sendResponse);
+        return true;
+    }
+
+    // UI 取消正在进行的后台下载任务
+    if (Message.Message === "offscreenCancel") {
+        cancelOffscreenDownloadJob(Message.taskId || Message.requestId).then(sendResponse);
+        return true;
+    }
+
+    // Popup 打开时同步当前标签所有进行中的后台任务进度
+    if (Message.Message === "offscreenGetTasks") {
+        const filterTabId = Number(Message.tabId) || 0;
+        const list = [];
+        for (const task of offscreenTasks.values()) {
+            if (!filterTabId || task.tabId === filterTabId) {
+                list.push(serializeTaskState(task));
+            }
+        }
+        sendResponse({ ok: true, tasks: list });
+        return true;
+    }
+
+    // Offscreen Worker 动态补充跨域名切片/密钥 CDN 主机到该任务的 DNR 请求头规则
+    if (Message.Message === "offscreenEnsureHosts") {
+        const task = offscreenTasks.get(Message.taskId);
+        if (!task) {
+            sendResponse({ ok: false });
+            return true;
+        }
+        let added = false;
+        for (const h of (Message.hosts || [])) {
+            if (h && !task.hosts.has(h)) {
+                task.hosts.add(h);
+                added = true;
+            }
+        }
+        if (added) {
+            syncOffscreenTaskDnrRule(task).finally(() => sendResponse({ ok: true }));
+            return true;
+        }
+        sendResponse({ ok: true });
+        return true;
+    }
+
+    // Offscreen Worker 上报实时进度
+    if (Message.Message === "offscreenTaskProgress") {
+        const task = offscreenTasks.get(Message.taskId);
+        if (!task) { return; }
+        task.phase = Message.phase || task.phase;
+        task.status = Message.phase === "merging" ? "merging" : "running";
+        if (Number.isFinite(Message.percent)) { task.percent = Message.percent; }
+        if (Number.isFinite(Message.downloadedBytes)) { task.downloadedBytes = Message.downloadedBytes; }
+        if (Number.isFinite(Message.current)) { task.current = Message.current; }
+        if (Number.isFinite(Message.total)) { task.total = Message.total; }
+        broadcastOffscreenState(task);
+        return;
+    }
+
+    // Offscreen Worker 完成 OPFS 混流，交由 Service Worker 触发浏览器最终保存
+    if (Message.Message === "offscreenTaskReadyToSave") {
+        const task = offscreenTasks.get(Message.taskId);
+        if (!task) { return; }
+        task.status = "saving";
+        task.phase = "saving";
+        task.percent = 100;
+        broadcastOffscreenState(task);
+
+        // DNR 请求头使命已完成，立即移除规则
+        removeOffscreenTaskDnrRule(task);
+
+        const finalName = deriveCleanOutputName(task.rawFileName, task.rawTitle, task.rawUrl, Message.ext || "mp4");
+        const triggerSave = (filename, retried = false) => {
+            chrome.downloads.download({
+                url: Message.blobUrl,
+                filename,
+                saveAs: task.batch ? false : task.saveAs
+            }, function (downloadId) {
+                const err = chrome.runtime.lastError;
+                if (!downloadId) {
+                    if (!retried && err?.message === "Invalid filename") {
+                        triggerSave(stringModify(filename), true);
+                        return;
+                    }
+                    task.status = "error";
+                    task.error = err?.message || "Download save failed";
+                    broadcastOffscreenState(task);
+                    releaseOffscreenTask(task.taskId, true);
+                    return;
+                }
+                task.downloadId = downloadId;
+                offscreenTaskByDownloadId.set(downloadId, task.taskId);
+            });
+        };
+        triggerSave(finalName, false);
+        return;
+    }
+
+    // Offscreen Worker 遇到直播流或未知加密需要人工介入时自动回退打开 m3u8.html
+    if (Message.Message === "offscreenTaskFailed") {
+        const task = offscreenTasks.get(Message.taskId);
+        if (!task) { return; }
+        const primaryData = task.primaryData;
+        const tabId = task.tabId;
+        const code = Message.code;
+
+        if (code === "LIVE_HLS" || code === "FALLBACK_PARSER") {
+            task.status = "done";
+            broadcastOffscreenState(task);
+            releaseOffscreenTask(task.taskId, false);
+            if (primaryData) {
+                if (tabId > 0) { G.tabId = tabId; }
+                openParser(primaryData, code === "LIVE_HLS" ? {} : { autoDown: true });
+            }
+            return;
+        }
+
+        task.status = "error";
+        task.error = Message.error || "Remux failed";
+        broadcastOffscreenState(task);
+        releaseOffscreenTask(task.taskId, false);
+        return;
+    }
+});
+
+chrome.downloads.onChanged.addListener(function (delta) {
+    if (!delta.state) { return; }
+    const taskId = offscreenTaskByDownloadId.get(delta.id);
+    if (!taskId) { return; }
+    const task = offscreenTasks.get(taskId);
+    if (delta.state.current === "complete") {
+        if (task) {
+            task.status = "done";
+            task.phase = "done";
+            task.percent = 100;
+            broadcastOffscreenState(task);
+        }
+        releaseOffscreenTask(taskId, true);
+    } else if (delta.state.current === "interrupted") {
+        if (task) {
+            task.status = "error";
+            task.error = delta.error?.current || "Download interrupted";
+            broadcastOffscreenState(task);
+        }
+        releaseOffscreenTask(taskId, true);
+    }
+});

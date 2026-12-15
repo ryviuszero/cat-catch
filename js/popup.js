@@ -119,6 +119,7 @@ function AddMedia(data, currentTab = true) {
                 <img src="img/regex.png" class="regex ${data.isRegex ? "" : "hide"}" title="${i18n.regexTitle}"/>
                 <span class="group">${data.group && G.showGroup ? `[${data.group}]` : ""}</span>
                 <span class="name ${data.parsing || data.isRegex || data.tabId == -1 ? "bold" : ""}">${trimName}</span>
+                <span class="offscreen-status hide"></span>
                 <span class="size ${data.size ? "" : "hide"}">${data.size}</span>
                 <img src="img/copy.png" class="icon copy" id="copy" title="${i18n.copy}"/>
                 <img src="img/parsing.png" class="icon parsing ${data.parsing ? "" : "hide"}" id="parsing" data-type="${data.parsing}" title="${i18n.parser}"/>
@@ -265,7 +266,7 @@ function AddMedia(data, currentTab = true) {
     await getClipboardText(data);
     catDownload(data, { ffmpeg: "addFile" });
   });
-  // 页面内解码得到的轨道 一键和同一个视频的另一条轨道 (视频 + 音频) 在线合并
+  // 页面内解码得到的轨道 一键和同一个视频的另一条轨道 (视频 + 音频) 本地静默合并
   data.html.find("#umpMerge").click(function (event) {
     event.stopPropagation();
     const other = umpCounterpart(data);
@@ -273,7 +274,12 @@ function AddMedia(data, currentTab = true) {
       Tips(umpIsAudio(data) ? i18n.noVideo : i18n.noAudio, 2000);
       return false;
     }
-    catDownload(umpIsAudio(data) ? [other, data] : [data, other], { ffmpeg: "merge" });
+    const pair = umpIsAudio(data) ? [other, data] : [data, other];
+    if (!G.isFirefox) {
+      startPopupOffscreenMerge(pair);
+      return false;
+    }
+    catDownload(pair, { ffmpeg: "merge" });
     return false;
   });
   umpRefresh(data);
@@ -346,6 +352,18 @@ function AddMedia(data, currentTab = true) {
       Tips(i18n.blobM3u8DLError, 1500);
     }
     if (G.m3u8AutoDown && data.parsing == "m3u8") {
+      if (!G.isFirefox) {
+        if (data._offscreenTaskId) {
+          chrome.runtime.sendMessage({
+            Message: "offscreenCancel",
+            taskId: data._offscreenTaskId,
+            requestId: data.requestId
+          });
+          return false;
+        }
+        startPopupOffscreenDownload(data, false);
+        return false;
+      }
       openParser(data, { autoDown: true });
       return false;
     }
@@ -602,6 +620,10 @@ $('#DownFile').click(function () {
       continue;
     }
     if (G.m3u8AutoDown && data.parsing == "m3u8") {
+      if (!G.isFirefox) {
+        startPopupOffscreenDownload(data, true);
+        continue;
+      }
       openParser(data, { autoDown: true, autoClose: true });
       continue;
     }
@@ -621,18 +643,19 @@ $('#DownFile').click(function () {
 // 合并下载
 $mergeDown.click(async function () {
   const [checkedData, maxSize] = getCheckedData();
-  // for (let data of checkedData) {
-  //   await getClipboardText(data);
-  // }
+  if (!G.isFirefox && checkedData.length === 2) {
+    startPopupOffscreenMerge(checkedData);
+    return true;
+  }
   const taskId = Date.parse(new Date());
-  // 都是m3u8 自动合并并发送到ffmpeg
+  // 都是m3u8 自动合并
   if (checkedData.every(data => isM3U8(data))) {
     checkedData.forEach(function (data, index) {
       openParser(data, { ffmpeg: "merge", quantity: checkedData.length, taskId: taskId, autoDown: true, autoClose: true, isMaster: index === 0 });
     });
     return true;
   }
-  catDownload(checkedData, { ffmpeg: "merge" })
+  catDownload(checkedData, { ffmpeg: "merge" });
 });
 // 复制选中文件
 $('#AllCopy').click(function () {
@@ -1006,10 +1029,16 @@ const interval = setInterval(async function () {
 
     $mediaList.append($current);
     UItoggle();
+    hydrateOffscreenProgress();
   });
-  // 监听资源数据
+  // 监听资源数据与后台静默混流进度
   chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
-    if (!Message.Message || !Message.data) { return; }
+    if (!Message.Message) { return; }
+    if (Message.Message == "offscreenProgress" && Message.state) {
+      applyOffscreenProgressToPopup(Message.state);
+      return;
+    }
+    if (!Message.data) { return; }
     // 添加资源
     if (Message.Message == "popupAddData") {
       const html = AddMedia(Message.data, Message.data.tabId == G.tabId);
@@ -1110,6 +1139,96 @@ const interval = setInterval(async function () {
 window.addEventListener('beforeunload', function () {
   chrome.runtime.sendMessage(chrome.runtime.id, { Message: "clearRedundant" });
 });
+
+// 后台 Offscreen 一键静默下载与混流 UI 绑定
+function startPopupOffscreenDownload(data, batch = false) {
+  chrome.runtime.sendMessage({
+    Message: "offscreenStartDownload",
+    tabId: data.tabId || G.tabId,
+    data: trimData(data),
+    filename: data.downFileName,
+    preferredVariantUrl: data._selectedVariantUrl || null,
+    preferredAudioUrl: data._selectedAudioUrl || null,
+    batch: batch
+  }, function (resp) {
+    if (chrome.runtime.lastError || !resp || !resp.ok) {
+      openParser(data, batch ? { autoDown: true, autoClose: true } : { autoDown: true });
+      return;
+    }
+    if (resp.state) {
+      applyOffscreenProgressToPopup(resp.state);
+    }
+  });
+}
+
+function startPopupOffscreenMerge(items) {
+  chrome.runtime.sendMessage({
+    Message: "offscreenStartDownload",
+    tabId: items[0]?.tabId || G.tabId,
+    items: items.map(it => trimData(it)),
+    filename: items[0]?.downFileName
+  }, function (resp) {
+    if (chrome.runtime.lastError || !resp || !resp.ok) {
+      catDownload(items, { ffmpeg: "merge" });
+      return;
+    }
+    if (resp.state) {
+      applyOffscreenProgressToPopup(resp.state);
+    }
+  });
+}
+
+function hydrateOffscreenProgress() {
+  if (G.isFirefox) { return; }
+  chrome.runtime.sendMessage({ Message: "offscreenGetTasks", tabId: G.tabId }, function (resp) {
+    if (chrome.runtime.lastError || !resp || !Array.isArray(resp.tasks)) { return; }
+    for (const st of resp.tasks) {
+      applyOffscreenProgressToPopup(st);
+    }
+  });
+}
+
+function applyOffscreenProgressToPopup(state) {
+  const targetIds = Array.isArray(state.relatedRequestIds) && state.relatedRequestIds.length
+    ? state.relatedRequestIds
+    : [state.requestId];
+  for (const list of allData.values()) {
+    for (const rid of targetIds) {
+      const data = list.get(rid);
+      if (!data || !data.html) { continue; }
+      const $heading = data.html.find(".panel-heading");
+      const $badge = data.html.find(".offscreen-status");
+      const $dlBtn = data.html.find("#download");
+
+      if (state.status === "running" || state.status === "merging" || state.status === "saving") {
+        data._offscreenTaskId = state.taskId;
+        const pct = Math.max(0, Math.min(100, Number(state.percent) || 0));
+        $heading.addClass("offscreen-active").css("--offscreen-pct", `${pct}%`);
+        const sizePart = state.downloadedBytes > 1024 ? ` · ${byteToSize(state.downloadedBytes)}` : "";
+        const label = state.status === "merging"
+          ? `${i18n.merging || "Merging"}`
+          : (state.status === "saving" ? `${i18n.saving || "Saving"}` : `${pct}%${sizePart}`);
+        $badge.text(label).removeClass("hide");
+        $dlBtn.attr("src", "img/stop.svg").removeClass("download").addClass("stop").attr("title", i18n.stopDownload || "Stop");
+      } else {
+        data._offscreenTaskId = null;
+        $heading.removeClass("offscreen-active").css("--offscreen-pct", "0%");
+        $dlBtn.attr("src", "img/download.svg").removeClass("stop").addClass("download").attr("title", i18n.download || "Download");
+        if (state.status === "done") {
+          $badge.text("MP4 ✓").removeClass("hide");
+          setTimeout(() => {
+            if (!data._offscreenTaskId) { $badge.addClass("hide"); }
+          }, 2500);
+        } else if (state.status === "error") {
+          $badge.text(i18n.downloadFailed || "Failed").removeClass("hide");
+          Tips(state.error || "Download failed", 2500);
+        } else {
+          $badge.addClass("hide").text("");
+        }
+      }
+    }
+  }
+}
 
 // 按钮状态更新
 function updateButton() {

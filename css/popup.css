@@ -398,6 +398,37 @@ label {
 .moreButton div {
   margin-right: 3px;
 }
+.panel-heading.offscreen-active {
+  background-image: linear-gradient(
+    to right,
+    rgb(26 115 232 / 16%) var(--offscreen-pct, 0%),
+    transparent var(--offscreen-pct, 0%)
+  );
+}
+.offscreen-status {
+  flex: none;
+  margin-right: 4px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: bold;
+  font-variant-numeric: tabular-nums;
+  color: var(--text2-color);
+  background: rgb(26 115 232 / 10%);
+  white-space: nowrap;
+}
+@media (prefers-color-scheme: dark) {
+  .panel-heading.offscreen-active {
+    background-image: linear-gradient(
+      to right,
+      rgb(56 189 248 / 22%) var(--offscreen-pct, 0%),
+      transparent var(--offscreen-pct, 0%)
+    );
+  }
+  .offscreen-status {
+    background: rgb(56 189 248 / 18%);
+  }
+}
 .panel .confirm {
   text-align: center;
 }

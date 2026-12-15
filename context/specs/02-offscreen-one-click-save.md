@@ -24,7 +24,7 @@ Deliver a seamless "see video -> click once -> `.mp4` saved to Downloads" experi
 
 ## Status
 
-planned
+completed
 
 ## Dependencies
 
