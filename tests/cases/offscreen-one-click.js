@@ -130,15 +130,15 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
         // 4. 真实世界长视频 + no-referrer 反盗链 CDN + M3U8 302 重定向场景 (72 切片 + 禁止 Referer/Origin 否则返回 403)
         if (url.pathname === '/noref-redirect') {
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Course-Lecture-01</title></head><body><script>fetch('/entry/10240_.m3u8');</script></body></html>`);
+            res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Course-Lecture-01</title></head><body><script>fetch('/entry/10240.m3u8');</script></body></html>`);
             return true;
         }
-        if (url.pathname === '/entry/10240_.m3u8') {
-            res.writeHead(302, { Location: '/edge-cdn/real-subpath/10240_.m3u8' });
+        if (url.pathname === '/entry/10240.m3u8') {
+            res.writeHead(302, { Location: '/edge-cdn/real-subpath/10240.m3u8' });
             res.end();
             return true;
         }
-        if (url.pathname === '/edge-cdn/real-subpath/10240_.m3u8') {
+        if (url.pathname === '/edge-cdn/real-subpath/10240.m3u8') {
             const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:3'];
             for (let i = 0; i < 72; i++) {
                 if (i > 0) { lines.push('#EXT-X-DISCONTINUITY'); }
@@ -286,10 +286,10 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
     await popup.close();
     await watchPage.close();
 
-    // 4. 验证 72 切片 (>48 滑窗上限) 长视频 + no-referrer + 302 重定向 + Popup 残留预览规则下不死锁且零 403
+    // 4. 验证 72 切片长视频 + no-referrer + 302 重定向 + Popup 残留预览规则下不死锁且零 403
     const norefPage = await browser.open(site.origin + '/noref-redirect');
     const norefTabId = await browser.tabId('/noref-redirect');
-    await until(() => browser.sw.eval(`(cacheData[${norefTabId}] || []).some(it => it.url.includes('10240_.m3u8'))`), 8000);
+    await until(() => browser.sw.eval(`(cacheData[${norefTabId}] || []).some(it => it.url.includes('10240.m3u8'))`), 8000);
 
     const norefPopup = await openPage(browser, `popup.html?tabId=${norefTabId}`);
     await until(() => norefPopup.eval(`document.querySelectorAll('#mediaList .panel').length >= 1`), 8000);
@@ -299,7 +299,7 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
     const filesBeforeLong = browser.files();
     await norefPopup.eval(`(() => {
         for (const [, d] of allData.get(true)) {
-            if (d.url.includes('10240_.m3u8')) {
+            if (d.url.includes('10240.m3u8')) {
                 d.html.find('#download').click();
                 return true;
             }
@@ -308,7 +308,7 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
     })()`);
 
     const longMp4 = await browser.download(filesBeforeLong, 25000);
-    const computedSmartName = await browser.sw.eval(`deriveCleanOutputName('10240_.m3u8', (cacheData[${norefTabId}] || [])[0]?.title, 'http://x/10240_.m3u8', 'mp4')`);
+    const computedSmartName = await browser.sw.eval(`deriveCleanOutputName('10240.m3u8', (cacheData[${norefTabId}] || [])[0]?.title, 'http://x/10240.m3u8', 'mp4')`);
     const longInfo = longMp4 ? await inspectMp4(longMp4) : null;
     c.check(
         '72 切片长视频 + no-referrer 反盗链 + 302 重定向场景不卡死、不报 403，完整输出 Fast-Start MP4 且自动复用视频标题命名',

@@ -26,15 +26,42 @@ const offscreenTaskByBlobUrl = new Map();
 // 通过记录本扩展自身发起下载的目标文件名并在 onDeterminingFilename 中精确 suggest，100% 保证保存为真实视频标题
 const expectedDownloadFilenamesByUrl = new Map();
 const expectedDownloadFilenamesById = new Map();
+let catCatchDetermineTimer = null;
+
+function maybeDetachCatCatchDetermineListener() {
+    if (!chrome.downloads?.onDeterminingFilename) { return; }
+    if (expectedDownloadFilenamesByUrl.size === 0 && expectedDownloadFilenamesById.size === 0) {
+        if (chrome.downloads.onDeterminingFilename.hasListener(onCatCatchDetermineFilename)) {
+            chrome.downloads.onDeterminingFilename.removeListener(onCatCatchDetermineFilename);
+        }
+        if (catCatchDetermineTimer) {
+            clearTimeout(catCatchDetermineTimer);
+            catCatchDetermineTimer = null;
+        }
+    }
+}
+
+function onCatCatchDetermineFilename(item, suggest) {
+    const byId = expectedDownloadFilenamesById.get(item.id);
+    const byUrl = expectedDownloadFilenamesByUrl.get(item.url) || expectedDownloadFilenamesByUrl.get(item.finalUrl);
+    const desired = byId?.filename || byUrl?.filename;
+    if (desired) {
+        expectedDownloadFilenamesById.delete(item.id);
+        if (item.url) { expectedDownloadFilenamesByUrl.delete(item.url); }
+        if (item.finalUrl) { expectedDownloadFilenamesByUrl.delete(item.finalUrl); }
+        suggest({ filename: desired, conflictAction: "uniquify" });
+    }
+    maybeDetachCatCatchDetermineListener();
+}
 
 function rememberExpectedDownloadFilename(url, filename, downloadId = 0) {
     if (!filename) { return; }
     const now = Date.now();
     for (const [k, v] of expectedDownloadFilenamesByUrl) {
-        if (now - v.at > 120000) { expectedDownloadFilenamesByUrl.delete(k); }
+        if (now - v.at > 30000) { expectedDownloadFilenamesByUrl.delete(k); }
     }
     for (const [k, v] of expectedDownloadFilenamesById) {
-        if (now - v.at > 120000) { expectedDownloadFilenamesById.delete(k); }
+        if (now - v.at > 30000) { expectedDownloadFilenamesById.delete(k); }
     }
     if (url) {
         expectedDownloadFilenamesByUrl.set(url, { filename, at: now });
@@ -42,19 +69,19 @@ function rememberExpectedDownloadFilename(url, filename, downloadId = 0) {
     if (downloadId) {
         expectedDownloadFilenamesById.set(downloadId, { filename, at: now });
     }
-}
-
-if (chrome.downloads?.onDeterminingFilename) {
-    chrome.downloads.onDeterminingFilename.addListener(function (item, suggest) {
-        const byId = expectedDownloadFilenamesById.get(item.id);
-        const byUrl = expectedDownloadFilenamesByUrl.get(item.url) || expectedDownloadFilenamesByUrl.get(item.finalUrl);
-        const desired = byId?.filename || byUrl?.filename;
-        if (desired) {
-            expectedDownloadFilenamesById.delete(item.id);
-            if (item.url) { expectedDownloadFilenamesByUrl.delete(item.url); }
-            suggest({ filename: desired, conflictAction: "uniquify" });
-        }
-    });
+    // 仅在本扩展发起保存的瞬间按需挂载 onDeterminingFilename，命名完成后立即卸载监听器，
+    // 彻底消除与其他下载管理扩展的 chrome://extensions 命名冲突提示
+    if (chrome.downloads?.onDeterminingFilename &&
+        !chrome.downloads.onDeterminingFilename.hasListener(onCatCatchDetermineFilename)) {
+        chrome.downloads.onDeterminingFilename.addListener(onCatCatchDetermineFilename);
+    }
+    if (catCatchDetermineTimer) { clearTimeout(catCatchDetermineTimer); }
+    catCatchDetermineTimer = setTimeout(() => {
+        catCatchDetermineTimer = null;
+        expectedDownloadFilenamesByUrl.clear();
+        expectedDownloadFilenamesById.clear();
+        maybeDetachCatCatchDetermineListener();
+    }, 10000);
 }
 
 function canUseOffscreenRemux() {
@@ -643,7 +670,6 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
                     releaseOffscreenTask(task.taskId, true);
                     return;
                 }
-                rememberExpectedDownloadFilename(Message.blobUrl, filename, downloadId);
                 task.downloadId = downloadId;
                 offscreenTaskByDownloadId.set(downloadId, task.taskId);
             });
