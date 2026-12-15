@@ -180,10 +180,28 @@ function serializeTaskState(task) {
         phase: task.phase,
         percent: task.percent,
         downloadedBytes: task.downloadedBytes,
+        speedBps: task.speedBps || 0,
         current: task.current,
         total: task.total,
         error: task.error || ""
     };
+}
+
+async function resolveOptimalM3u8Threads() {
+    let localThread = 0;
+    try {
+        const stored = await chrome.storage.local.get({ thread: 0 });
+        localThread = Number(stored?.thread) || 0;
+    } catch (_) { /* ignore */ }
+    if (localThread >= 1 && localThread <= 32) {
+        return localThread;
+    }
+    const syncThread = Number(G.M3u8Thread) || 0;
+    // 若用户曾加载过旧版默认 6 线程缓存，自动提升至 16 并发以跑满 HTTP/2 与海外多节点 CDN 带宽
+    if (!syncThread || syncThread === 6) {
+        return 16;
+    }
+    return Math.max(1, Math.min(32, syncThread));
 }
 
 function broadcastOffscreenState(task) {
@@ -346,6 +364,9 @@ async function startOffscreenDownloadJob(payload) {
         phase: "parsing",
         percent: 0,
         downloadedBytes: 0,
+        speedBps: 0,
+        lastSpeedAt: Date.now(),
+        lastSpeedBytes: 0,
         current: 0,
         total: 0,
         error: ""
@@ -379,6 +400,7 @@ async function startOffscreenDownloadJob(payload) {
                 void chrome.runtime.lastError;
             });
         } else {
+            const chosenThreads = await resolveOptimalM3u8Threads();
             chrome.runtime.sendMessage({
                 Message: "offscreenRunTask",
                 taskId,
@@ -389,7 +411,7 @@ async function startOffscreenDownloadJob(payload) {
                 canFlipHeaderMode,
                 preferredVariantUrl: payload.preferredVariantUrl || null,
                 preferredAudioUrl: payload.preferredAudioUrl || null,
-                thread: Number(G.M3u8Thread) || 6,
+                thread: chosenThreads,
                 onlyAudio: Boolean(payload.onlyAudio || G.M3u8OnlyAudio)
             }, function () {
                 void chrome.runtime.lastError;
@@ -512,14 +534,25 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         return true;
     }
 
-    // Offscreen Worker 上报实时进度
+    // Offscreen Worker 上报实时进度（含指数平滑实时下载速率计算）
     if (Message.Message === "offscreenTaskProgress") {
         const task = offscreenTasks.get(Message.taskId);
         if (!task) { return; }
         task.phase = Message.phase || task.phase;
         task.status = Message.phase === "merging" ? "merging" : "running";
         if (Number.isFinite(Message.percent)) { task.percent = Message.percent; }
-        if (Number.isFinite(Message.downloadedBytes)) { task.downloadedBytes = Message.downloadedBytes; }
+        if (Number.isFinite(Message.downloadedBytes)) {
+            const now = Date.now();
+            const dt = (now - (task.lastSpeedAt || now)) / 1000;
+            const db = Message.downloadedBytes - (task.lastSpeedBytes || 0);
+            if (dt >= 0.35 && db >= 0) {
+                const instBps = db / dt;
+                task.speedBps = task.speedBps > 0 ? Math.round(task.speedBps * 0.6 + instBps * 0.4) : Math.round(instBps);
+                task.lastSpeedAt = now;
+                task.lastSpeedBytes = Message.downloadedBytes;
+            }
+            task.downloadedBytes = Message.downloadedBytes;
+        }
         if (Number.isFinite(Message.current)) { task.current = Message.current; }
         if (Number.isFinite(Message.total)) { task.total = Message.total; }
         broadcastOffscreenState(task);

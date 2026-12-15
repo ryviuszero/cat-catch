@@ -178,7 +178,7 @@
                 return {
                     target: new MB.StreamTarget(writableStream, {
                         chunked: true,
-                        chunkSize: 8 * 1024 * 1024
+                        chunkSize: 16 * 1024 * 1024
                     }),
                     isOpfs: true,
                     async getResultBlob() {

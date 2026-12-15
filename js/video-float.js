@@ -1140,9 +1140,10 @@
             row.heading.classList.add("offscreen-active");
             row.heading.style.setProperty("--offscreen-pct", `${pct}%`);
             const sizePart = st.downloadedBytes > 1024 ? ` · ${byteToSize(st.downloadedBytes)}` : "";
+            const speedPart = st.speedBps > 10240 ? ` · ${byteToSize(st.speedBps)}/s` : "";
             row.progressBadge.textContent = st.status == "merging"
                 ? i18n("merging")
-                : (st.status == "saving" ? i18n("saving") : `${pct}%${sizePart}`);
+                : (st.status == "saving" ? i18n("saving") : `${pct}%${sizePart}${speedPart}`);
             row.progressBadge.style.display = "";
             setIcon(row.downloadBtn, "stop", i18n("stopDownload"));
         } else {

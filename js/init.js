@@ -137,8 +137,8 @@ G.OptionLists = {
     invokeText: `m3u8dlre:"\${url}" --save-dir "%USERPROFILE%\\Downloads" --del-after-done --save-name "\${title}_\${now}" --auto-select \${referer|exists:'-H "Referer: *"'}`,
     invokeConfirm: false,
 
-    // m3u8解析器默认参数
-    M3u8Thread: 6,
+    // m3u8解析器默认参数 (默认 16 并发连接以充分利用现代 HTTP/2 与多边缘 CDN 带宽)
+    M3u8Thread: 16,
     M3u8Mp4: false,
     M3u8OnlyAudio: false,
     M3u8SkipDecrypt: false,

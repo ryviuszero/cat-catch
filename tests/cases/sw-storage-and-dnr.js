@@ -46,7 +46,7 @@ test('Service Worker 大列表持久化、DNR 命名空间隔离与轻量请求�
         }
         if (url.pathname === '/slow-dnr/index.m3u8') {
             const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:3'];
-            for (let i = 0; i < 10; i++) { lines.push('#EXTINF:2.0,', `seg-${i}.ts`); }
+            for (let i = 0; i < 32; i++) { lines.push('#EXTINF:2.0,', `seg-${i}.ts`); }
             lines.push('#EXT-X-ENDLIST');
             send(req, res, Buffer.from(lines.join('\n')), 'application/vnd.apple.mpegurl');
             return true;

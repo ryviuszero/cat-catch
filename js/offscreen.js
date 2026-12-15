@@ -604,10 +604,12 @@
                     });
                 };
 
-                const perStreamThreads = Math.max(2, Math.ceil(thread / 2));
+                // 分轨视频满载使用全部并发线程，小体积独立音轨叠加轻量并发，避免视频轨线程减半拖慢速度
+                const videoThreads = Math.max(4, thread);
+                const audioThreads = Math.min(6, Math.max(3, Math.ceil(thread / 3)));
                 const [videoRes, audioRes] = await Promise.all([
                     downloadMediaPlaylist(ctx, selection.videoUrl, null, {
-                        thread: perStreamThreads,
+                        thread: videoThreads,
                         onlyAudio: false,
                         onProgressRatio(ratio, bytes, cur, tot) {
                             pV = ratio; bV = bytes; cV = cur; tV = tot;
@@ -615,7 +617,7 @@
                         }
                     }),
                     downloadMediaPlaylist(ctx, selection.audioUrl, null, {
-                        thread: Math.max(2, Math.floor(thread / 2)),
+                        thread: audioThreads,
                         onlyAudio: true,
                         onProgressRatio(ratio, bytes) {
                             pA = ratio; bA = bytes;
@@ -813,6 +815,14 @@
 
         const runCore = () => (msg.type === "merge" ? runDirectMergeTask(ctx, msg) : runM3u8Task(ctx, msg));
 
+        // 持有 WebLock 提示 Chromium 内核该隐藏 Offscreen 进程正在执行活跃前台任务，避免 Windows 后台 EcoQoS 降频节流
+        let releaseWebLock = null;
+        if (navigator.locks && typeof navigator.locks.request === "function") {
+            navigator.locks.request(`cat-catch-remux-${taskId}`, () => new Promise((resolve) => {
+                releaseWebLock = resolve;
+            })).catch(() => {});
+        }
+
         try {
             sendProgress(taskId, { phase: "parsing", percent: 1, downloadedBytes: 0 });
             let result;
@@ -870,6 +880,11 @@
             }, () => {
                 void chrome.runtime.lastError;
             });
+        } finally {
+            if (releaseWebLock) {
+                releaseWebLock();
+                releaseWebLock = null;
+            }
         }
     }
 

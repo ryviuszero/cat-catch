@@ -114,7 +114,7 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
         // 慢速多切片清单，用于测试实时进度与中途取消
         if (url.pathname === '/slow/index.m3u8') {
             const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:3'];
-            for (let i = 0; i < 16; i++) {
+            for (let i = 0; i < 36; i++) {
                 lines.push('#EXTINF:2.089796,', `seg-${i}.ts`);
             }
             lines.push('#EXT-X-ENDLIST');
@@ -122,7 +122,7 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
             return true;
         }
         if (/^\/slow\/seg-\d+\.ts$/.test(url.pathname)) {
-            await sleep(300);
+            await sleep(350);
             send(req, res, baseTs, 'video/mp2t');
             return true;
         }

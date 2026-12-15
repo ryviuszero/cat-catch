@@ -1352,9 +1352,10 @@ function applyOffscreenProgressToPopup(state) {
         const pct = Math.max(0, Math.min(100, Number(state.percent) || 0));
         $heading.addClass("offscreen-active").css("--offscreen-pct", `${pct}%`);
         const sizePart = state.downloadedBytes > 1024 ? ` · ${byteToSize(state.downloadedBytes)}` : "";
+        const speedPart = state.speedBps > 10240 ? ` · ${byteToSize(state.speedBps)}/s` : "";
         const label = state.status === "merging"
           ? `${i18n.merging || "Merging"}`
-          : (state.status === "saving" ? `${i18n.saving || "Saving"}` : `${pct}%${sizePart}`);
+          : (state.status === "saving" ? `${i18n.saving || "Saving"}` : `${pct}%${sizePart}${speedPart}`);
         $badge.text(label).removeClass("hide");
         $dlBtn.attr("src", "img/stop.svg").removeClass("download").addClass("stop").attr("title", i18n.stopDownload || "Stop");
       } else {

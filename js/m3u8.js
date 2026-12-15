@@ -1144,7 +1144,7 @@ $("#rangeStart, #rangeEnd, #thread").keyup(function () {
                 $(this).val(_fragments.length);
                 break;
             case 'thread':
-                $(this).val(6);
+                $(this).val(16);
                 break;
         }
         return;
