@@ -95,8 +95,11 @@ const createIframeFFmpeg = (callback) => {
 }
 
 function start() {
-    // 提前打开ffmpeg页面
-    if (_ffmpeg && G.iframeFFmpeg) {
+    const useLocalFfmpeg = Boolean(_ffmpeg && _ffmpeg !== "addFile" && typeof CatCatchRemuxer !== "undefined");
+    const localMergeBlobs = [];
+
+    // 仅在显式 addFile 发送到外部在线 FFmpeg 时才预加载 iframe
+    if (_ffmpeg === "addFile" && G.iframeFFmpeg) {
         createIframeFFmpeg();
     }
 
@@ -212,7 +215,15 @@ function start() {
         // 转为blob
         const blob = ArrayBufferToBlob(buffer, { type: fragment.contentType });
 
-        // 发送到ffmpeg
+        // 本地 Mediabunny + OPFS 音视频混流 / 转封装（零外部网络请求）
+        if (useLocalFfmpeg) {
+            localMergeBlobs[fragment.index] = blob;
+            down.buffer[fragment.index] = null;
+            $dom.downFileProgress(i18n.merging || i18n.downloadComplete);
+            return;
+        }
+
+        // 显式发送到外部在线 ffmpeg (addFile)
         if (_ffmpeg) {
             sendFile(_ffmpeg, blob, fragment);
             $dom.downFileProgress(i18n.sendFfmpeg);
@@ -231,8 +242,48 @@ function start() {
     });
 
     // 全部下载完成事件
-    down.on('allCompleted', function (buffer) {
+    down.on('allCompleted', async function (buffer) {
         $("#stopDownload").hide();
+
+        if (useLocalFfmpeg) {
+            itemDOM.forEach(($dom) => $dom.downFileProgress(i18n.merging || "Merging..."));
+            const fallbackBlobs = localMergeBlobs.slice();
+            try {
+                const merged = await CatCatchRemuxer.mergeBlobsLocal(localMergeBlobs, {
+                    onlyAudio: _ffmpeg === "onlyAudio"
+                });
+                localMergeBlobs.length = 0;
+
+                let baseName = _data[0]?.title || _data[0]?.downFileName || getUrlFileName(_data[0]?.url || "video");
+                baseName = baseName.replace(/\.[a-zA-Z0-9]{1,5}$/, "");
+                baseName = stringModify(baseName) || "video";
+                const outFileName = `${baseName}.${merged.ext}`;
+
+                itemDOM.forEach(($dom) => $dom.downFileProgress(i18n.saving));
+                const downloadId = await CatCatchRemuxer.downloadBlobAndCleanup({
+                    blob: merged.blob,
+                    filename: outFileName,
+                    saveAs: G.saveAs,
+                    cleanup: merged.cleanup,
+                    sanitizeFilename: stringModify
+                });
+                down.fragments[0].downId = downloadId;
+            } catch (err) {
+                console.log("Local track merge failed, saving tracks individually:", err);
+                fallbackBlobs.forEach((blob, idx) => {
+                    if (!blob) { return; }
+                    const frag = down.fragments[idx];
+                    chrome.downloads.download({
+                        url: URL.createObjectURL(blob),
+                        filename: frag.downFileName,
+                        saveAs: G.saveAs
+                    }, function (downloadId) {
+                        frag.downId = downloadId;
+                    });
+                });
+            }
+            return;
+        }
 
         // 检查 down.fragments 是否都为边下边存 检查自动关闭
         if (down.fragments.every(item => item.fileStream) && $("#autoClose").prop("checked")) {

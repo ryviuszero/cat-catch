@@ -95,8 +95,12 @@ let recorder = false; // 开关
 let recorderLast = "";  // 最后下载的url
 
 
-/* mp4 转码工具 */
+/* mp4 转码与本地混流工具 */
 let transmuxer = undefined;
+let remuxSession = undefined;
+const peerMergeTracks = [];
+let localMasterMergeState = null;
+let peerSlaveCleanup = null;
 
 /* DOM */
 const $fileSize = $("#fileSize");   // 下载文件大小 进度
@@ -317,18 +321,39 @@ function init() {
 }
 
 const channel = new BroadcastChannel('m3u8Channel');
-channel.onmessage = (event) => {
+channel.onmessage = async (event) => {
     const data = event.data;
+    if (!data || !data.Message) { return; }
     if (data.Message == "mergeData" && data.data && _isMaster == 1 && _taskId == data.data.taskId) {
+        if (data.data.localMerge && typeof CatCatchRemuxer !== "undefined") {
+            peerMergeTracks.push(data.data);
+            channel.postMessage({ Message: "mergeDataReceived", taskId: data.data.taskId, localMerge: true });
+            await tryCompleteMasterLocalMerge();
+            return;
+        }
         data.data.tabId = currentTabId;
         createIframeFFmpeg(data.data);
         channel.postMessage({ Message: "mergeDataReceived", taskId: data.data.taskId });
     }
     if (data.Message == "mergeDataReceived" && _isMaster == 0 && _taskId == data.taskId) {
+        if (data.localMerge) {
+            $progress.html(i18n.merging);
+            return;
+        }
         setTimeout(() => {
             $progress.html(i18n.sendFfmpeg);
             $("#autoClose").prop("checked") && closeTab();
         }, 1000);
+    }
+    if (data.Message == "mergeDataDone" && _isMaster == 0 && _taskId == data.taskId) {
+        if (typeof peerSlaveCleanup === "function") {
+            try { await peerSlaveCleanup(); } catch (_) { /* ignore */ }
+            peerSlaveCleanup = null;
+        }
+        $progress.html(i18n.downloadComplete);
+        if ($("#autoClose").prop("checked")) {
+            setTimeout(() => closeTab(), 500);
+        }
     }
 };
 
@@ -407,7 +432,7 @@ hls.on(Hls.Events.MANIFEST_PARSED, function (event, data) {
                 chrome.tabs.update({ url: url });
             });
             html.find("label").click(function () {
-                dataMerge.video = item;
+                dataMerge.audio = item;
             });
             $("#next_audio").append(html);
         }
@@ -1045,7 +1070,7 @@ $("input").keyup(function () {
 });
 // 只要音频
 $("#onlyAudio").on("change", function () {
-    if (transmuxer) {
+    if (transmuxer || remuxSession) {
         $(this).prop("checked", !$(this).prop("checked"));
         alert(i18n.runningCannotChangeSettings);
         return;
@@ -1055,7 +1080,7 @@ $("#onlyAudio").on("change", function () {
     }
 });
 $("#mp4").on("change", function () {
-    if (transmuxer) {
+    if (transmuxer || remuxSession) {
         $(this).prop("checked", !$(this).prop("checked"));
         alert(i18n.runningCannotChangeSettings);
         return;
@@ -1066,7 +1091,7 @@ $("#mp4").on("change", function () {
     }
 });
 $("#StreamSaver, #StreamTest").on("change", function () {
-    if (transmuxer) {
+    if (transmuxer || remuxSession) {
         $(this).prop("checked", !$(this).prop("checked"));
         alert(i18n.runningCannotChangeSettings);
         return;
@@ -1078,7 +1103,7 @@ $("#StreamSaver, #StreamTest").on("change", function () {
     }
 });
 $("#ffmpeg").on("change", function () {
-    if (transmuxer) {
+    if (transmuxer || remuxSession) {
         $(this).prop("checked", !$(this).prop("checked"));
         alert(i18n.runningCannotChangeSettings);
         return;
@@ -1259,8 +1284,12 @@ $("#mergeTs").click(async function () {
     }
     skipDecrypt = $("#skipDecrypt").prop("checked");    // 是否跳过解密
 
-    // 估算检查文件大小
-    if (!$("#StreamSaver").prop("checked") && estimateFileSize > G.chromeLimitSize && confirm(i18n("fileTooLargeStream", ["2G"]))) {
+    const willUseLocalRemux = !skipDecrypt && !isSendFfmpeg && _ffmpeg !== "addFile" &&
+        typeof CatCatchRemuxer !== "undefined" &&
+        ($("#mp4").prop("checked") || $("#ffmpeg").prop("checked") || $("#onlyAudio").prop("checked") || Boolean(_ffmpeg));
+
+    // 估算检查文件大小（启用本地 OPFS 流式重封装时内存恒定，无需强制跳转 StreamSaver）
+    if (!willUseLocalRemux && !$("#StreamSaver").prop("checked") && estimateFileSize > G.chromeLimitSize && confirm(i18n("fileTooLargeStream", ["2G"]))) {
         $("#StreamSaver").prop("checked", true);
     }
 
@@ -1282,9 +1311,8 @@ $("#mergeTs").click(async function () {
     }
     $("#stopDownload").show();
 
-    // 提前打开ffmpeg
-    // _ffmpeg && createIframeFFmpeg();
-    if (_ffmpeg || $("#ffmpeg").prop("checked")) {
+    // 仅在用户显式点击“发送到在线FFmpeg”时才预加载外部 iframe
+    if (isSendFfmpeg || _ffmpeg === "addFile") {
         _isMaster == 1 && createIframeFFmpeg();
     }
 
@@ -1609,47 +1637,102 @@ async function downloadNew(start = 0, end = _fragments.length) {
         return buffer.slice(tsStartIndex);
     }, 'preprocess');
 
-    // 解密函数
-    down.use(function (buffer, fragment) {
-        return new Promise(function (resolve, reject) {
-            // 跳过解密 录制模式 切片不存在加密 跳过解密 直接返回
-            if (skipDecrypt || recorder || !fragment.encrypted || !fragment.decryptdata) {
-                /**
-                 * (!fragment.live || fragment.index == 0)
-                 * 如果是直接下载直播流 只有第一个切片才会添加MAP 否则每个切片都添加MAP视频无法播放。
-                 */
-                if (fragment.initSegment && (!fragment.live || fragment.index == 0)) {
-                    buffer = addInitSegmentData(buffer, fragment.initSegment);
-                }
-                resolve(buffer);
-                return;
+    const useLocalRemux = !recorder && !fileStream && !skipDecrypt && !isSendFfmpeg && _ffmpeg !== "addFile" &&
+        typeof CatCatchRemuxer !== "undefined" &&
+        (downSet.mp4 || downSet.ffmpeg || downSet.onlyAudio || Boolean(_ffmpeg));
+
+    if (useLocalRemux) {
+        down.useExternalConsumption = true;
+        remuxSession = CatCatchRemuxer.createHlsRemuxSession({
+            fragments: down.fragments,
+            initDataMap: initData,
+            defaultInitSegment: _fragments[0]?.initSegment || null,
+            onlyAudio: downSet.onlyAudio,
+            onSegmentConsumed(nextIdx) {
+                down.markConsumed(nextIdx);
             }
-            // 载入密钥 开始解密
-            try {
-                decryptor.expandKey(fragment.decryptdata.keyContent);
-                const iv = fragment.decryptdata.iv ?? new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, fragment.sn]);
-                buffer = decryptor.decrypt(buffer, 0, iv.buffer, true);
-            } catch (e) {
-                $progress.html(i18n.decryptionError + e);
-                down.stop();
-                buttonState("#mergeTs", true);
-                console.log(e);
-                reject(e);
-                return;
+        });
+    }
+
+    // 解密函数（原生 WebCrypto AES-CBC 硬件加速 + 软件回退）
+    down.use(async function (buffer, fragment) {
+        const ensureInitLoaded = async (initSegment) => {
+            if (!initSegment || !initSegment.url) { return null; }
+            let val = initData.get(initSegment.url);
+            let waited = 0;
+            while (val === true && waited < 10000) {
+                await new Promise(r => setTimeout(r, 50));
+                waited += 50;
+                val = initData.get(initSegment.url);
             }
-            // 如果存在MAP切片 把MAP整合进buffer
-            // MAP切片不需要解密
-            if (fragment.initSegment) {
+            if ((!val || val === true) && initSegment.data) {
+                val = initSegment.data.buffer || initSegment.data;
+            }
+            if (val && val !== true && remuxSession) {
+                remuxSession.setInitSegment(initSegment.url, val);
+            }
+            return val && val !== true ? val : null;
+        };
+
+        if (fragment.initSegment) {
+            await ensureInitLoaded(fragment.initSegment);
+        } else if (fragment.index === 0 && _fragments[0]?.initSegment) {
+            await ensureInitLoaded(_fragments[0].initSegment);
+        }
+
+        // 跳过解密 录制模式 切片不存在加密 跳过解密 直接返回
+        if (skipDecrypt || recorder || !fragment.encrypted || !fragment.decryptdata) {
+            if (!remuxSession && fragment.initSegment && (!fragment.live || fragment.index == 0)) {
                 buffer = addInitSegmentData(buffer, fragment.initSegment);
             }
-            resolve(buffer);
-        });
+            return buffer;
+        }
+
+        // 等待异步下载中的密钥就绪
+        let keyBuf = fragment.decryptdata.keyContent;
+        let waitedKey = 0;
+        while (keyBuf === true && waitedKey < 10000) {
+            await new Promise(r => setTimeout(r, 50));
+            waitedKey += 50;
+            keyBuf = fragment.decryptdata.keyContent;
+        }
+        if ((!keyBuf || keyBuf === true) && fragment.decryptdata.uri) {
+            const resp = await fetch(fragment.decryptdata.uri);
+            if (!resp.ok) {
+                throw new Error("Key HTTP " + resp.status);
+            }
+            keyBuf = await resp.arrayBuffer();
+            if (keyBuf.byteLength === 16) {
+                keyContent.set(fragment.decryptdata.uri, keyBuf);
+            }
+        }
+
+        try {
+            const iv = fragment.decryptdata.iv ?? AESDecryptor.buildDefaultIv(fragment.sn);
+            buffer = await decryptor.decryptAsync(buffer, keyBuf, iv, true);
+        } catch (e) {
+            $progress.html(i18n.decryptionError + e);
+            down.stop();
+            remuxSession && remuxSession.abort();
+            remuxSession = undefined;
+            buttonState("#mergeTs", true);
+            console.log(e);
+            throw e;
+        }
+
+        // 非本地混流模式才直接把 MAP 拼接到切片头部；本地混流由 Mediabunny HLS 解复用器统一挂载 #EXT-X-MAP
+        if (!remuxSession && fragment.initSegment) {
+            buffer = addInitSegmentData(buffer, fragment.initSegment);
+        }
+        return buffer;
     }, 'decrypt');
-    // 转码函数 如果存在down.mapTag 跳过转码
-    if (downSet.mp4 && !down.mapTag) {
+
+    // 仅在边下边存（fileStream）且勾选 mp4 时使用传统 mux.js 流式转封装（移至顺序队列避免多线程乱序写坏状态机）
+    let streamTransmuxSegment = null;
+    if (!useLocalRemux && fileStream && downSet.mp4 && !down.mapTag) {
         let tempBuffer = null;
         let head = true;
-        transmuxer = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: false, remux: !downSet.onlyAudio });    // mux.js 对象
+        transmuxer = new muxjs.mp4.Transmuxer({ keepOriginalTimestamps: false, remux: !downSet.onlyAudio });
         transmuxer.on('data', function (segment) {
             if (downSet.onlyAudio && segment.type != "audio") { return; }
             if (head) {
@@ -1661,12 +1744,13 @@ async function downloadNew(start = 0, end = _fragments.length) {
             }
             tempBuffer = segment.data;
         });
-        down.use(async function (buffer, fragment) {
+        streamTransmuxSegment = function (buffer, fragment) {
+            tempBuffer = null;
             head = fragment.index == 0;
             transmuxer.push(new Uint8Array(buffer));
             transmuxer.flush();
-            return tempBuffer ? tempBuffer.buffer : buffer;
-        }, 'transcode');
+            return tempBuffer ? tempBuffer : new Uint8Array(buffer);
+        };
     }
     // 下载错误
     down.on('downloadError', function (fragment, error) {
@@ -1709,18 +1793,20 @@ async function downloadNew(start = 0, end = _fragments.length) {
     down.on('allCompleted', async function (buffer) {
         if (recorder) { return; }
         $("#stopDownload").hide();
+        $("#ForceDownload").hide(); // 强制下载
+        $("#errorDownload").hide(); // 重下所有失败项
+
         if (fileStream) {
-            fileStream.close();
+            await fileStream.close();
             fileStream = undefined;
             $progress.html(i18n.downloadComplete);
+        } else if (remuxSession) {
+            await finalizeLocalRemux(down, { forceSkipMissing: false });
         } else {
             mergeTsNew(down);
         }
         transmuxer?.off && transmuxer.off('data');
         transmuxer = undefined;
-
-        $("#ForceDownload").hide(); // 强制下载
-        $("#errorDownload").hide(); // 重下所有失败项
 
         buttonState("#mergeTs", true);
     });
@@ -1734,8 +1820,14 @@ async function downloadNew(start = 0, end = _fragments.length) {
     });
     if (fileStream) {
         // 返回写入的 Promise 下载器等它完成再下载后面的切片
-        down.on('sequentialPush', function (buffer) {
-            return fileStream && fileStream.write(new Uint8Array(buffer));
+        down.on('sequentialPush', function (buffer, fragment) {
+            const outChunk = streamTransmuxSegment ? streamTransmuxSegment(buffer, fragment) : new Uint8Array(buffer);
+            return fileStream && fileStream.write(outChunk);
+        });
+    } else if (remuxSession) {
+        const activeSession = remuxSession;
+        down.on('sequentialPush', function (buffer, fragment) {
+            activeSession.pushSegment(fragment.index, buffer);
         });
     }
     down.on('error', function (error) {
@@ -1800,7 +1892,12 @@ async function downloadNew(start = 0, end = _fragments.length) {
     down.start();
 
     // 强制下载
-    $("#ForceDownload").off().click(function () {
+    $("#ForceDownload").off().click(async function () {
+        if (remuxSession) {
+            down.stop();
+            await finalizeLocalRemux(down, { forceSkipMissing: true });
+            return;
+        }
         mergeTsNew(down);
     });
 
@@ -1816,6 +1913,10 @@ async function downloadNew(start = 0, end = _fragments.length) {
     // 停止下载
     $("#stopDownload").off().click(function () {
         down.stop();
+        if (remuxSession) {
+            remuxSession.abort();
+            remuxSession = undefined;
+        }
         setTimeout(() => {
             fileStream && fileStream.close();
             $progress.html(i18n.stopDownload);
@@ -1848,6 +1949,132 @@ function addInitSegmentData(buffer, initSegment) {
     newData.set(new Uint8Array(initSegmentData), 0);
     newData.set(new Uint8Array(buffer), initLength);
     return newData.buffer;
+}
+
+function resolveOutputBaseFileName() {
+    let fileName = "";
+    const customFilename = $('#customFilename').val().trim();
+    if (customFilename) {
+        fileName = customFilename;
+    } else if (_fileName) {
+        fileName = _fileName;
+    } else {
+        fileName = GetFileName(_m3u8Url);
+    }
+    let originalExt = null;
+    if (/\.[a-zA-Z0-9]{1,4}$/.test(fileName)) {
+        const parts = fileName.split(".");
+        originalExt = parts.pop();
+        fileName = parts.join(".");
+    }
+    return { fileName, customFilename, originalExt };
+}
+
+async function tryCompleteMasterLocalMerge() {
+    if (!localMasterMergeState) { return; }
+    const expectedQuantity = Math.max(2, parseInt(_quantity) || 2);
+    if (peerMergeTracks.length + 1 < expectedQuantity) { return; }
+
+    const { result: ownResult, fileName, customFilename, originalExt, down } = localMasterMergeState;
+    localMasterMergeState = null;
+    $progress.html(i18n.merging);
+
+    let merged = null;
+    try {
+        const blobs = [ownResult.blob, ...peerMergeTracks.map(item => item.blob)];
+        merged = await CatCatchRemuxer.mergeBlobsLocal(blobs, {
+            onlyAudio: downSet.onlyAudio
+        });
+        const finalExt = (customFilename && originalExt) ? originalExt : merged.ext;
+        const downloadId = await CatCatchRemuxer.downloadBlobAndCleanup({
+            blob: merged.blob,
+            filename: `${fileName}.${finalExt}`,
+            saveAs: $("#saveAs").prop("checked"),
+            cleanup: merged.cleanup,
+            sanitizeFilename: stringModify
+        });
+        downId = downloadId;
+        $(".openDir").show();
+        buttonState("#mergeTs", true);
+    } catch (err) {
+        console.log("Local dual-track merge failed, saving master track directly:", err);
+        apiDownload(ownResult.blob, fileName, ownResult.ext, ownResult.cleanup);
+    } finally {
+        try { await ownResult.cleanup(); } catch (_) { /* ignore */ }
+        peerMergeTracks.length = 0;
+        channel.postMessage({ Message: "mergeDataDone", taskId: _taskId });
+        down && down.destroy();
+    }
+}
+
+async function finalizeLocalRemux(down, opts = {}) {
+    const activeSession = remuxSession;
+    remuxSession = undefined;
+    if (!activeSession) { return; }
+
+    $progress.html(i18n.merging);
+    const { fileName, customFilename, originalExt } = resolveOutputBaseFileName();
+
+    let result = null;
+    try {
+        result = await activeSession.finalize({
+            forceSkipMissing: Boolean(opts.forceSkipMissing)
+        });
+    } catch (err) {
+        console.log("Local Mediabunny remux failed, falling back to raw segments:", err);
+        const rawBlob = activeSession.getRawFallbackBlob("video/MP2T");
+        await activeSession.abort();
+        if (rawBlob) {
+            const rawExt = (customFilename && originalExt) ? originalExt : (GetExt(down.fragments[0]?.url || "") || "ts");
+            apiDownload(rawBlob, fileName, rawExt);
+            down.destroy();
+            return;
+        }
+        $progress.html(String(err));
+        buttonState("#mergeTs", true);
+        return;
+    }
+
+    // Master M3U8 音视频分轨多标签页本地无损合并（BroadcastChannel 传递 OPFS File 零拷贝引用）
+    if (_ffmpeg == "merge" && (parseInt(_quantity) || 1) > 1) {
+        if (_isMaster != 1) {
+            peerSlaveCleanup = result.cleanup;
+            channel.postMessage({
+                Message: "mergeData",
+                data: {
+                    localMerge: true,
+                    taskId: _taskId,
+                    quantity: parseInt(_quantity) || 2,
+                    title: fileName,
+                    blob: result.blob
+                }
+            });
+            $progress.html(i18n.merging);
+            down.destroy();
+            return;
+        }
+        localMasterMergeState = { result, fileName, customFilename, originalExt, down };
+        await tryCompleteMasterLocalMerge();
+        return;
+    }
+
+    const finalExt = (customFilename && originalExt) ? originalExt : result.ext;
+    try {
+        const downloadId = await CatCatchRemuxer.downloadBlobAndCleanup({
+            blob: result.blob,
+            filename: `${fileName}.${finalExt}`,
+            saveAs: $("#saveAs").prop("checked"),
+            cleanup: result.cleanup,
+            sanitizeFilename: stringModify
+        });
+        downId = downloadId;
+        $(".openDir").show();
+        buttonState("#mergeTs", true);
+    } catch (err) {
+        console.log(err);
+        apiDownload(result.blob, fileName, finalExt, result.cleanup);
+    }
+    down.destroy();
 }
 
 // 合并下载
@@ -1966,7 +2193,24 @@ function mergeTsNew(down) {
         down.destroy();
     }
 }
-function apiDownload(fileBlob, fileName, ext) {
+function apiDownload(fileBlob, fileName, ext, cleanup = null) {
+    if (typeof CatCatchRemuxer !== "undefined") {
+        CatCatchRemuxer.downloadBlobAndCleanup({
+            blob: fileBlob,
+            filename: fileName + "." + ext,
+            saveAs: $("#saveAs").prop("checked"),
+            cleanup: cleanup,
+            sanitizeFilename: stringModify
+        }).then(function (downloadId) {
+            downId = downloadId;
+            $(".openDir").show();
+            buttonState("#mergeTs", true);
+        }).catch(function (err) {
+            console.log(err);
+            buttonState("#mergeTs", true);
+        });
+        return;
+    }
     chrome.downloads.download({
         url: URL.createObjectURL(fileBlob),
         filename: fileName + "." + ext,
@@ -1992,8 +2236,13 @@ function initDownload() {
     fileStream = undefined; // 流式下载 文件流
     // 转码工具初始化
     transmuxer = undefined;
+    if (remuxSession) {
+        remuxSession.abort();
+        remuxSession = undefined;
+    }
     // 避免下载中途 更改设置 暂时储存下载配置
     downSet.mp4 = $("#mp4").prop("checked");
+    downSet.ffmpeg = $("#ffmpeg").prop("checked");
     downSet.onlyAudio = $("#onlyAudio").prop("checked");
 
     // 恢复切片UI状态

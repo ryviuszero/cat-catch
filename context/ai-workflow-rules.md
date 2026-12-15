@@ -1,0 +1,20 @@
+# AI Workflow Rules
+
+## Scope and decisions
+
+- Work incrementally on one authorized spec unit at a time. Split work into a new spec unit when a task crosses system boundaries or grows beyond one focused session.
+- Prioritize reusing mature open-source packages (placed in `lib/` with license attribution) and native browser APIs over writing low-level protocols from scratch.
+- Keep reference research separate from approved requirements. Edit the governing spec brief when a requirement changes; a planning or context-setup request does not authorize code implementation.
+- Record unresolved product decisions in `context/progress-tracker.md`. Ask the user when an ambiguity changes UX or architecture and cannot be safely inferred.
+- Protected files or paths: `LICENSE` (GPLv3 must remain intact) and `tests/fixtures/*` (binary regression fixtures; add new fixtures rather than mutating existing ones).
+
+## Keep project records in sync
+
+- Update `context/project-overview.md` for product scope changes, `context/architecture.md` for system boundary or invariant changes, and `context/code-standards.md` for build/lint/test conventions.
+- When a spec unit changes lifecycle state (`planned` -> `active` -> `verifying` -> `completed`), update its brief, `context/specs/00-build-plan.md`, and `context/progress-tracker.md` in the same turn.
+- Keep `context/progress-tracker.md` concise and resumption-focused; link to spec briefs and test results rather than pasting transcripts.
+
+## Close or hand off work
+
+- Before marking any spec unit `completed`, run `npx eslint@10 .`, verify `manifest.json` validity, and run applicable `node tests/run.js` cases (adding a new regression case under `tests/cases/` when introducing new pipeline behavior).
+- Record any environment-blocked or manual browser verification steps explicitly alongside the outcome in `context/progress-tracker.md`.

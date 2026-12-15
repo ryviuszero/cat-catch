@@ -7,6 +7,8 @@ class Downloader {
         this.events = {};                // events
         this.pipeline = [];              // 数据处理管线
         this.autoRetry = false;          // 默认不会自动重试
+        this.maxLookahead = 24;          // 流式顺序消费时的最大超前切片数（滑动窗口背压）
+        this.useExternalConsumption = false; // 由外部（如本地混流器）推进 consumedIndex
         this.init();
     }
     /**
@@ -21,9 +23,11 @@ class Downloader {
         this.buffersize = 0;             // 已下载buffer大小
         this.duration = 0;               // 已下载时长
         this.pushIndex = 0;              // 推送顺序下载索引
+        this.consumedIndex = 0;          // 已被下游真正消费完成的切片索引
         this.controller = [];            // 储存中断控制器
         this.running = 0;                // 正在下载数量
         this.writing = null;             // 顺序推送的数据还没处理完 (流式保存正在写入) 时的 Promise
+        this._backpressureWaiters = [];  // 背压挂起的下载协程唤醒队列
     }
     /**
      * 设置监听
@@ -101,6 +105,7 @@ class Downloader {
         }
         this.controller.forEach(controller => { controller?.abort() });
         this.state = 'abort';
+        this._releaseBackpressure();
     }
     /**
      * 检查对象是否错误列表内
@@ -117,20 +122,100 @@ class Downloader {
         return [...this.errorIndexes].map(index => this.fragments[index]);
     }
     /**
+     * 标记外部消费者已处理到哪个索引，用于滑动窗口背压唤醒
+     * @param {number} nextConsumedIndex
+     */
+    markConsumed(nextConsumedIndex) {
+        if (nextConsumedIndex > this.consumedIndex) {
+            this.consumedIndex = nextConsumedIndex;
+        }
+        this._releaseBackpressure();
+    }
+    /**
+     * 检查当前是否超出滑动窗口超前上限
+     * @returns {boolean}
+     */
+    _shouldThrottleLookahead() {
+        if (!this.events["sequentialPush"] || !this.events["sequentialPush"].length) {
+            return false;
+        }
+        if (!this.maxLookahead || this.maxLookahead <= 0) {
+            return false;
+        }
+        if (this.state === 'abort' || this.errorIndexes.size > 0) {
+            return false;
+        }
+        const baseIndex = this.useExternalConsumption ? this.consumedIndex : this.pushIndex;
+        const limit = Math.max(this.maxLookahead, (this.thread || 6) + 4);
+        return (this.index - baseIndex) >= limit;
+    }
+    /**
+     * 唤醒因滑动窗口背压而挂起的下载任务
+     */
+    _releaseBackpressure() {
+        while (this._backpressureWaiters.length > 0 && !this._shouldThrottleLookahead()) {
+            const wake = this._backpressureWaiters.shift();
+            wake();
+        }
+    }
+    /**
+     * 等待滑动窗口允许继续拉取新切片
+     * @returns {Promise<void>}
+     */
+    _waitForLookaheadSlot() {
+        if (!this._shouldThrottleLookahead()) {
+            return Promise.resolve();
+        }
+        return new Promise(resolve => {
+            this._backpressureWaiters.push(resolve);
+        });
+    }
+    /**
      * 按照顺序推送buffer数据
      */
     sequentialPush() {
-        if (!this.events["sequentialPush"]) { return; }
+        if (!this.events["sequentialPush"] || !this.events["sequentialPush"].length) { return; }
         for (; this.pushIndex < this.fragments.length; this.pushIndex++) {
-            if (this.buffer[this.pushIndex]) {
-                // 监听函数可以返回 Promise (流式保存的写入) 写入跟不上下载时 用它让下载等一等
-                const results = this.events["sequentialPush"].map(callBack => callBack(this.buffer[this.pushIndex]));
-                this.writing = Promise.all([this.writing, ...results]).catch(error => console.log(error));
-                delete this.buffer[this.pushIndex];
+            const idx = this.pushIndex;
+            if (this.buffer[idx] !== undefined) {
+                const buf = this.buffer[idx];
+                const frag = this.fragments[idx];
+                delete this.buffer[idx];
+                if (!this.writing) {
+                    const results = this.events["sequentialPush"].map(callBack => callBack(buf, frag));
+                    if (results.some(r => r && typeof r.then === 'function')) {
+                        const p = Promise.all(results)
+                            .catch(error => console.log(error))
+                            .finally(() => {
+                                if (this.writing === p) { this.writing = null; }
+                                if (!this.useExternalConsumption) {
+                                    this.consumedIndex = this.pushIndex;
+                                    this._releaseBackpressure();
+                                }
+                            });
+                        this.writing = p;
+                    } else if (!this.useExternalConsumption) {
+                        this.consumedIndex = idx + 1;
+                    }
+                } else {
+                    const prev = this.writing;
+                    const p = prev
+                        .then(() => Promise.all(this.events["sequentialPush"].map(callBack => callBack(buf, frag))))
+                        .catch(error => console.log(error))
+                        .finally(() => {
+                            if (this.writing === p) { this.writing = null; }
+                            if (!this.useExternalConsumption) {
+                                this.consumedIndex = this.pushIndex;
+                                this._releaseBackpressure();
+                            }
+                        });
+                    this.writing = p;
+                }
                 continue;
             }
             break;
         }
+        this._releaseBackpressure();
     }
     /**
      * 限定下载范围
@@ -320,8 +405,18 @@ class Downloader {
 
                 // 下载完成
                 if (this.success == this.fragments.length) {
-                    this.state = 'done';
-                    this.emit('allCompleted', this.buffer, this.fragments);
+                    if (this.writing) {
+                        const pending = this.writing;
+                        pending.finally(() => {
+                            if (this.state !== 'abort') {
+                                this.state = 'done';
+                                this.emit('allCompleted', this.buffer, this.fragments);
+                            }
+                        });
+                    } else {
+                        this.state = 'done';
+                        this.emit('allCompleted', this.buffer, this.fragments);
+                    }
                 }
             }).catch((error) => {
                 console.log(error);
@@ -342,14 +437,21 @@ class Downloader {
                 this.emit('downloadError', fragment, error);
                 // 储存下载错误切片
                 this.errorIndexes.add(fragment.index);
+                this._releaseBackpressure();
             }).finally(() => {
                 if (this.controller[fragment.index] === controller) {
                     this.controller[fragment.index] = null;
                 }
                 this.running--;
-                // 下载下一个切片 流式保存时等前面的数据写完
-                if (!directDownload && this.index < this.fragments.length) {
-                    Promise.resolve(this.writing).then(() => this.downloader());
+                // 下载下一个切片 流式保存或本地混流时遵循写入/滑动窗口背压
+                if (!directDownload && this.index < this.fragments.length && this.state !== 'abort') {
+                    Promise.resolve(this.writing)
+                        .then(() => this._waitForLookaheadSlot())
+                        .then(() => {
+                            if (this.state !== 'abort' && this.index < this.fragments.length) {
+                                this.downloader();
+                            }
+                        });
                 }
             });
     }

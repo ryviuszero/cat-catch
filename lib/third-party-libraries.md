@@ -62,3 +62,10 @@ Download:
 lib/m3u8-decrypt.js
 Source: https://github.com/video-dev/hls.js/blob/master/src/crypt/aes-decryptor.ts
 License: Apache-2.0 license
+
+lib/mediabunny.min.js
+Source: https://github.com/Vanilagy/mediabunny
+License: MPL-2.0 license
+Version: 1.66.7
+Download:
+`npm pack mediabunny@1.66.7` -> `dist/bundles/mediabunny.min.cjs` -> `lib/mediabunny.min.js`
