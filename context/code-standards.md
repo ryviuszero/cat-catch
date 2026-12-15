@@ -39,3 +39,4 @@
 - Manifest & required file check: `node -e "const m = require('./manifest.json'); if (!m.manifest_version || !m.version) throw new Error('Invalid manifest');"`
 - Locale key sync check: `node tools/sync-locales.js`
 - Browser E2E regression suite (run serially, requires local Google Chrome): `node tests/run.js` (or `node tests/run.js <case-name>`)
+- Public-repo privacy & runtime safety check: Ensure zero third-party network telemetry in local remux paths, never expose captured `Cookie`/`Referer`/auth headers to page DOM, and verify `git diff` + `git config user.email` (`@users.noreply.github.com`) contain no local OS paths, personal emails, or real user URLs/titles from screenshots.

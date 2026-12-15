@@ -18,3 +18,9 @@
 
 - Before marking any spec unit `completed`, run `npx eslint@10 .`, verify `manifest.json` validity, and run applicable `node tests/run.js` cases (adding a new regression case under `tests/cases/` when introducing new pipeline behavior).
 - Record any environment-blocked or manual browser verification steps explicitly alongside the outcome in `context/progress-tracker.md`.
+
+## Public repository privacy & commit hygiene
+
+- **Sanitize bug-report reproductions**: Never copy real user browsing URLs, site names, video titles/codes from user screenshots, cookies/tokens, or names of private local extensions into source comments, `tests/cases/*`, `context/` docs, or commit messages. Always abstract real-world cases into neutral synthetic fixtures (e.g., `/noref-redirect`, `Course-Lecture-01`).
+- **No host paths or usernames**: Never commit machine-specific absolute paths or OS usernames (such as `C:\Users\<name>\...` or `/home/<name>/...`) into tracked files; use repository-relative paths only.
+- **Git identity & pre-push diff scan**: Keep `git config user.email` set to the GitHub `@users.noreply.github.com` address (never expose personal email addresses), and audit `git diff` before every commit/push to confirm zero personal identifiers, secrets, or scratch artifacts enter public history.
