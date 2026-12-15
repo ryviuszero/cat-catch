@@ -7,7 +7,8 @@ class Downloader {
         this.events = {};                // events
         this.pipeline = [];              // 数据处理管线
         this.autoRetry = false;          // 默认不会自动重试
-        this.maxLookahead = 24;          // 流式顺序消费时的最大超前切片数（滑动窗口背压）
+        this.maxLookahead = 48;          // 流式顺序消费时的最大超前切片数（滑动窗口背压）
+        this.stallTimeoutMs = 20000;     // 单个请求连续无字节到达的静默卡死超时 (ms)，收到数据块即重置
         this.useExternalConsumption = false; // 由外部（如本地混流器）推进 consumedIndex
         this.init();
     }
@@ -317,10 +318,27 @@ class Downloader {
         // 资源已下载 跳过
         // if (this.buffer[fragment.index]) { return; }
 
-        // 停止下载控制器
+        // 停止下载控制器 + 无数据静默卡死看门狗定时器（防止长视频 1000+ 切片中个别半开 TCP 连接永久卡住滑动窗口）
         const controller = new AbortController();
         this.controller[fragment.index] = controller;
         const options = { signal: controller.signal };
+        let timedOut = false;
+        let stallTimer = null;
+        const clearStallTimer = () => {
+            if (stallTimer) {
+                clearTimeout(stallTimer);
+                stallTimer = null;
+            }
+        };
+        const resetStallTimer = () => {
+            clearStallTimer();
+            if (this.stallTimeoutMs > 0) {
+                stallTimer = setTimeout(() => {
+                    timedOut = true;
+                    try { controller.abort(); } catch (_) { /* ignore */ }
+                }, this.stallTimeoutMs);
+            }
+        };
 
         // 下载前触发事件
         this.emit('start', fragment, options);
@@ -333,14 +351,18 @@ class Downloader {
             };
         }
 
+        resetStallTimer();
         // 开始下载
         fetch(fragment.url, options)
             .then(response => {
+                resetStallTimer();
                 if (!response.ok) {
+                    clearStallTimer();
                     throw new Error(response.status, { cause: 'HTTPError' });
                 }
                 const reader = response.body?.getReader();
                 if (!reader) {
+                    clearStallTimer();
                     throw new Error('Response body is not readable', { cause: 'EmptyBody' });
                 }
                 const contentLength = parseInt(response.headers.get('content-length')) || 0;
@@ -348,20 +370,27 @@ class Downloader {
                 let receivedLength = 0;
                 const chunks = [];
                 const pump = async () => {
-                    while (true) {
-                        const { value, done } = await reader.read();
-                        if (done) { break; }
+                    try {
+                        while (true) {
+                            const { value, done } = await reader.read();
+                            resetStallTimer();
+                            if (done) { break; }
 
-                        // 流式下载
-                        // 等写入完成再读下一块 否则网络比磁盘快时数据会堆在内存里
-                        if (fragment.fileStream) {
-                            await fragment.fileStream.write(new Uint8Array(value));
-                        } else {
-                            chunks.push(value);
+                            // 流式下载
+                            // 等写入完成再读下一块 否则网络比磁盘快时数据会堆在内存里
+                            if (fragment.fileStream) {
+                                clearStallTimer();
+                                await fragment.fileStream.write(new Uint8Array(value));
+                                resetStallTimer();
+                            } else {
+                                chunks.push(value);
+                            }
+
+                            receivedLength += value.length;
+                            this.emit('itemProgress', fragment, false, receivedLength, contentLength, value);
                         }
-
-                        receivedLength += value.length;
-                        this.emit('itemProgress', fragment, false, receivedLength, contentLength, value);
+                    } finally {
+                        clearStallTimer();
                     }
                     if (fragment.fileStream) {
                         return new ArrayBuffer();
@@ -419,22 +448,26 @@ class Downloader {
                     }
                 }
             }).catch((error) => {
+                clearStallTimer();
                 console.log(error);
-                if (error.name == 'AbortError') {
+                if (error.name == 'AbortError' && !timedOut) {
                     this.emit('stop', fragment, error);
                     return;
                 }
-                if (this.autoRetry) {
+                const effectiveErr = timedOut ? new Error('RequestTimeout', { cause: 'Timeout' }) : error;
+                if (this.autoRetry && this.state !== 'abort') {
+                    const isAuthForbidden = effectiveErr?.cause === 'HTTPError' &&
+                        (effectiveErr.message === '403' || effectiveErr.message === '401');
+                    const maxRetries = isAuthForbidden ? 1 : this.MAX_RETRIES;
                     fragment.retryCount = (fragment.retryCount || 0) + 1;
-                    if (fragment.retryCount <= this.MAX_RETRIES) {
-                        this.emit('retry', fragment, error);
-                        // this.downloader(fragment);
+                    if (fragment.retryCount <= maxRetries) {
+                        this.emit('retry', fragment, effectiveErr);
                         // 延迟重试
                         setTimeout(() => this.downloader(fragment), 500 * fragment.retryCount);
                         return;
                     }
                 }
-                this.emit('downloadError', fragment, error);
+                this.emit('downloadError', fragment, effectiveErr);
                 // 储存下载错误切片
                 this.errorIndexes.add(fragment.index);
                 this._releaseBackpressure();

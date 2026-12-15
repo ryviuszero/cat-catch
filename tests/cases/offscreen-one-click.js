@@ -126,6 +126,54 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
             send(req, res, baseTs, 'video/mp2t');
             return true;
         }
+
+        // 4. 真实世界长视频 + no-referrer 反盗链 CDN + M3U8 302 重定向场景 (72 切片 + 禁止 Referer/Origin 否则返回 403)
+        if (url.pathname === '/noref-redirect') {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Course-Lecture-01</title></head><body><script>fetch('/entry/10240_.m3u8');</script></body></html>`);
+            return true;
+        }
+        if (url.pathname === '/entry/10240_.m3u8') {
+            res.writeHead(302, { Location: '/edge-cdn/real-subpath/10240_.m3u8' });
+            res.end();
+            return true;
+        }
+        if (url.pathname === '/edge-cdn/real-subpath/10240_.m3u8') {
+            const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:3'];
+            for (let i = 0; i < 72; i++) {
+                if (i > 0) { lines.push('#EXT-X-DISCONTINUITY'); }
+                lines.push('#EXTINF:2.089796,', `10240_${i}.ts`);
+            }
+            lines.push('#EXT-X-ENDLIST');
+            send(req, res, Buffer.from(lines.join('\n')), 'application/vnd.apple.mpegurl');
+            return true;
+        }
+        if (/^\/edge-cdn\/real-subpath\/10240_\d+\.ts$/.test(url.pathname)) {
+            // 反盗链 no-referrer CDN：一旦收到伪造或残留泄露的 Referer / Origin 请求头即返回 403！
+            if (req.headers.referer || req.headers.origin) {
+                res.writeHead(403);
+                res.end('Forbidden Referer/Origin');
+                return true;
+            }
+            send(req, res, baseTs, 'video/mp2t');
+            return true;
+        }
+
+        // 5. autoReferer 请求头翻转自动恢复场景：M3U8 带 Referer，但切片节点禁止带 Referer (带 Referer 返回 403，剥离后返回 200)
+        if (url.pathname === '/flip/movie.m3u8') {
+            const lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:3', '#EXTINF:2.089796,', 'part-0.ts', '#EXTINF:2.089796,', 'part-1.ts', '#EXT-X-ENDLIST'];
+            send(req, res, Buffer.from(lines.join('\n')), 'application/vnd.apple.mpegurl');
+            return true;
+        }
+        if (/^\/flip\/part-\d+\.ts$/.test(url.pathname)) {
+            if (req.headers.referer) {
+                res.writeHead(403);
+                res.end('No Referer Allowed On Storage Node');
+                return true;
+            }
+            send(req, res, baseTs, 'video/mp2t');
+            return true;
+        }
     });
     c.defer(site.close);
 
@@ -237,4 +285,54 @@ test('Offscreen 后台一键静默下载 Master M3U8 为 MP4', async (c) => {
 
     await popup.close();
     await watchPage.close();
+
+    // 4. 验证 72 切片 (>48 滑窗上限) 长视频 + no-referrer + 302 重定向 + Popup 残留预览规则下不死锁且零 403
+    const norefPage = await browser.open(site.origin + '/noref-redirect');
+    const norefTabId = await browser.tabId('/noref-redirect');
+    await until(() => browser.sw.eval(`(cacheData[${norefTabId}] || []).some(it => it.url.includes('10240_.m3u8'))`), 8000);
+
+    const norefPopup = await openPage(browser, `popup.html?tabId=${norefTabId}`);
+    await until(() => norefPopup.eval(`document.querySelectorAll('#mediaList .panel').length >= 1`), 8000);
+    // 故意先在 Popup 中注入一条残留的内联预览 Referer 规则 (ID 200000)，确认 Offscreen 规则能彻底屏蔽其干扰
+    await norefPopup.eval(`new Promise(r => setRequestHeaders({ referer: ${JSON.stringify(site.origin + '/leaked-preview')} }, r))`);
+
+    const filesBeforeLong = browser.files();
+    await norefPopup.eval(`(() => {
+        for (const [, d] of allData.get(true)) {
+            if (d.url.includes('10240_.m3u8')) {
+                d.html.find('#download').click();
+                return true;
+            }
+        }
+        return false;
+    })()`);
+
+    const longMp4 = await browser.download(filesBeforeLong, 25000);
+    const longInfo = longMp4 ? await inspectMp4(longMp4) : null;
+    c.check(
+        '72 切片长视频 + no-referrer 反盗链 + 302 重定向场景不卡死、不报 403，完整输出 Fast-Start MP4',
+        Boolean(longMp4 && longInfo && longInfo.tracks.includes('video:avc') && longInfo.duration > 140),
+        longInfo
+    );
+
+    // 5. 验证切片节点拒绝 Referer 返回 403 时，Offscreen 自动翻转剥离 Referer 重试并成功保存 MP4
+    await norefPage.eval(`fetch('/flip/movie.m3u8', { referrerPolicy: 'unsafe-url' })`);
+    await until(() => norefPopup.eval(`(() => { for (const [, d] of allData.get(true)) { if (d.url.includes('/flip/movie.m3u8')) return true; } return false; })()`), 8000);
+
+    const filesBeforeFlip = browser.files();
+    await norefPopup.eval(`(() => {
+        for (const [, d] of allData.get(true)) {
+            if (d.url.includes('/flip/movie.m3u8')) {
+                d.html.find('#download').click();
+                return true;
+            }
+        }
+        return false;
+    })()`);
+
+    const flipMp4 = await browser.download(filesBeforeFlip, 20000);
+    c.check('切片 CDN 返回 403 时自动翻转 Referer 模式重试成功保存 MP4', Boolean(flipMp4 && flipMp4.length > 1000));
+
+    await norefPopup.close();
+    await norefPage.close();
 });

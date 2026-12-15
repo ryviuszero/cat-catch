@@ -192,17 +192,17 @@
         }
         if (Message.Message == "getM3u8Cache") {
             if (Message.url && m3u8Text.has(Message.url)) {
-                sendResponse({ success: true, data: m3u8Text.get(Message.url) });
+                sendResponse({ success: true, data: m3u8Text.get(Message.url), finalUrl: Message.url });
                 return true;
             }
             fetch(Message.url, { method: "GET", cache: "force-cache" })
-                .then(response => response.ok ? response.text() : Promise.reject(response.status))
-                .catch(() => fetch(Message.url, { method: "GET" }).then(r => r.ok ? r.text() : Promise.reject(r.status)))
-                .then(text => {
+                .then(response => response.ok ? response.text().then(t => ({ text: t, finalUrl: response.url || Message.url })) : Promise.reject(response.status))
+                .catch(() => fetch(Message.url, { method: "GET" }).then(r => r.ok ? r.text().then(t => ({ text: t, finalUrl: r.url || Message.url })) : Promise.reject(r.status)))
+                .then(({ text, finalUrl }) => {
                     if (text && text.length <= 2 * 1024 * 1024 && text.trimStart().startsWith("#EXTM3U")) {
                         m3u8Text.set(Message.url, text);
                     }
-                    sendResponse({ success: true, data: text });
+                    sendResponse({ success: true, data: text, finalUrl });
                 })
                 .catch(() => sendResponse({ success: false, error: "Failed to fetch" }));
             return true;

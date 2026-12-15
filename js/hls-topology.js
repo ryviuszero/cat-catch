@@ -102,7 +102,11 @@ function fetchM3u8TextFromTabOrSw(item) {
             const timer = setTimeout(() => ctrl.abort(), 6000);
             fetch(item.url, { method: "GET", cache: "force-cache", signal: ctrl.signal })
                 .catch(() => fetch(item.url, { method: "GET", signal: ctrl.signal }))
-                .then(resp => (resp && resp.ok) ? resp.text() : "")
+                .then(async (resp) => {
+                    if (!resp || !resp.ok) { return ""; }
+                    item._m3u8FinalUrl = resp.url || item.url;
+                    return resp.text();
+                })
                 .then(txt => resolve(String(txt || "").slice(0, 2 * 1024 * 1024)))
                 .catch(() => resolve(""))
                 .finally(() => clearTimeout(timer));
@@ -115,6 +119,7 @@ function fetchM3u8TextFromTabOrSw(item) {
                 { frameId: item.frameId ?? 0 },
                 function (resp) {
                     if (!chrome.runtime.lastError && resp && resp.success && resp.data && String(resp.data).trimStart().startsWith("#EXTM3U")) {
+                        item._m3u8FinalUrl = resp.finalUrl || item.url;
                         resolve(resp.data);
                         return;
                     }

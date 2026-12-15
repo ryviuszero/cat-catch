@@ -119,6 +119,40 @@
         });
     }
 
+    function isHttpForbiddenOrAuthError(err) {
+        const msg = String(err?.message || err || "");
+        return /^(401|403)\b/.test(msg) || /\bHTTP (401|403)\b/.test(msg);
+    }
+
+    function switchHeaderModeInBackground(taskId) {
+        return new Promise((resolve) => {
+            chrome.runtime.sendMessage({
+                Message: "offscreenSwitchHeaderMode",
+                taskId
+            }, (resp) => {
+                void chrome.runtime.lastError;
+                resolve(Boolean(resp && resp.ok));
+            });
+        });
+    }
+
+    function getTabCachedM3u8InBackground(taskId, url) {
+        return new Promise((resolve) => {
+            chrome.runtime.sendMessage({
+                Message: "offscreenGetTabM3u8Cache",
+                taskId,
+                url
+            }, (resp) => {
+                void chrome.runtime.lastError;
+                if (resp && resp.ok && resp.text && String(resp.text).trimStart().startsWith("#EXTM3U")) {
+                    resolve({ text: resp.text, finalUrl: resp.finalUrl || url });
+                    return;
+                }
+                resolve(null);
+            });
+        });
+    }
+
     async function fetchTextWithAbort(ctx, url) {
         await ensureHostsInBackground(ctx.taskId, [url]);
         const controller = new AbortController();
@@ -126,13 +160,48 @@
         try {
             const resp = await fetch(url, { signal: controller.signal });
             if (!resp.ok) {
-                throw new Error(`HTTP ${resp.status} fetching playlist`);
+                const err = new Error(`HTTP ${resp.status} fetching playlist`);
+                err.httpStatus = resp.status;
+                throw err;
             }
             const text = await resp.text();
             return { text, finalUrl: resp.url || url };
         } finally {
             ctx.abortControllers.delete(controller);
         }
+    }
+
+    /**
+     * 优先在线拉取最新 M3U8 清单（以获取 302 重定向后的真实 CDN baseUrl 及未过期的切片签名参数）；
+     * 仅在一次性 URL 已失效（如 403/404）或非 HTTP 地址时回退原标签缓存与预抓取文本（与 m3u8.js 逻辑一致）
+     */
+    async function fetchPlaylistFreshFirst(ctx, url, fallbackText = null, fallbackFinalUrl = null) {
+        if (!url || !/^https?:\/\//i.test(url)) {
+            if (fallbackText && String(fallbackText).trimStart().startsWith("#EXTM3U")) {
+                return { text: fallbackText, finalUrl: fallbackFinalUrl || url };
+            }
+            return fetchTextWithAbort(ctx, url);
+        }
+        try {
+            const fresh = await fetchTextWithAbort(ctx, url);
+            if (fresh.text && String(fresh.text).trimStart().startsWith("#EXTM3U")) {
+                return fresh;
+            }
+        } catch (fetchErr) {
+            if (ctx.aborted) { throw fetchErr; }
+            const tabCached = await getTabCachedM3u8InBackground(ctx.taskId, url);
+            if (tabCached) {
+                return tabCached;
+            }
+            if (fallbackText && String(fallbackText).trimStart().startsWith("#EXTM3U")) {
+                return { text: fallbackText, finalUrl: fallbackFinalUrl || url };
+            }
+            throw fetchErr;
+        }
+        if (fallbackText && String(fallbackText).trimStart().startsWith("#EXTM3U")) {
+            return { text: fallbackText, finalUrl: fallbackFinalUrl || url };
+        }
+        throw new Error("INVALID_M3U8_CONTENT");
     }
 
     async function fetchBufferWithAbort(ctx, url, byteRange = null) {
@@ -229,9 +298,9 @@
         } = opts;
 
         let m3u8Text = presetText;
-        let baseUrl = playlistUrl;
+        let baseUrl = opts.presetFinalUrl || playlistUrl;
         if (!m3u8Text) {
-            const fetched = await fetchTextWithAbort(ctx, playlistUrl);
+            const fetched = await fetchPlaylistFreshFirst(ctx, playlistUrl, opts.fallbackText || null, opts.fallbackFinalUrl || null);
             m3u8Text = fetched.text;
             baseUrl = fetched.finalUrl;
         }
@@ -380,7 +449,9 @@
                     }
                     keyMap.set(keyUrl, buf);
                 } catch (e) {
-                    e.code = "FALLBACK_PARSER";
+                    if (!isHttpForbiddenOrAuthError(e)) {
+                        e.code = "FALLBACK_PARSER";
+                    }
                     throw e;
                 }
             }
@@ -437,6 +508,7 @@
             };
 
             down.on("completed", function () {
+                ctx.completedSegments = (ctx.completedSegments || 0) + 1;
                 const now = Date.now();
                 if (onProgressRatio && (now - lastProgressAt >= 180 || down.success === down.total)) {
                     lastProgressAt = now;
@@ -482,13 +554,14 @@
         const thread = Number(msg.thread) || 6;
         const onlyAudio = Boolean(msg.onlyAudio);
 
-        let rootText = msg.manifestText || null;
-        let baseUrl = msg.url;
-        if (!rootText) {
-            const fetched = await fetchTextWithAbort(ctx, msg.url);
-            rootText = fetched.text;
-            baseUrl = fetched.finalUrl;
-        }
+        const fetchedRoot = await fetchPlaylistFreshFirst(
+            ctx,
+            msg.url,
+            msg.manifestText || null,
+            msg.manifestFinalUrl || msg.url
+        );
+        const rootText = fetchedRoot.text;
+        const baseUrl = fetchedRoot.finalUrl;
 
         const rootManifest = parseM3u8Manifest(rootText);
         let finalResult = null;
@@ -569,6 +642,7 @@
         } else {
             // 单级 Media M3U8
             finalResult = await downloadMediaPlaylist(ctx, baseUrl, rootText, {
+                presetFinalUrl: baseUrl,
                 thread,
                 onlyAudio,
                 onProgressRatio(ratio, bytes, current, total) {
@@ -617,7 +691,9 @@
 
             const results = await Promise.all(items.map(async (item, idx) => {
                 if (item.isM3u8) {
-                    const r = await downloadMediaPlaylist(ctx, item.url, item.manifestText || null, {
+                    const r = await downloadMediaPlaylist(ctx, item.url, null, {
+                        fallbackText: item.manifestText || null,
+                        fallbackFinalUrl: item.manifestFinalUrl || item.url,
                         thread: 4,
                         onlyAudio: false,
                         onProgressRatio(ratio, bytes) {
@@ -699,11 +775,34 @@
         }
     }
 
+    async function resetContextForRetry(ctx) {
+        if (!ctx) { return; }
+        for (const controller of ctx.abortControllers) {
+            try { controller.abort(); } catch (_) { /* ignore */ }
+        }
+        ctx.abortControllers.clear();
+        for (const down of ctx.downloaders) {
+            try { down.stop(); } catch (_) { /* ignore */ }
+        }
+        ctx.downloaders.clear();
+        for (const sess of ctx.remuxSessions) {
+            try { await sess.abort(); } catch (_) { /* ignore */ }
+        }
+        ctx.remuxSessions.clear();
+        while (ctx.cleanups.length > 0) {
+            const fn = ctx.cleanups.pop();
+            try { await fn(); } catch (_) { /* ignore */ }
+        }
+        ctx.completedSegments = 0;
+    }
+
     async function executeTask(msg) {
         const taskId = msg.taskId;
         const ctx = {
             taskId,
             aborted: false,
+            headerFlipped: false,
+            completedSegments: 0,
             abortControllers: new Set(),
             downloaders: new Set(),
             remuxSessions: new Set(),
@@ -712,11 +811,28 @@
         };
         activeTasks.set(taskId, ctx);
 
+        const runCore = () => (msg.type === "merge" ? runDirectMergeTask(ctx, msg) : runM3u8Task(ctx, msg));
+
         try {
             sendProgress(taskId, { phase: "parsing", percent: 1, downloadedBytes: 0 });
-            const result = msg.type === "merge"
-                ? await runDirectMergeTask(ctx, msg)
-                : await runM3u8Task(ctx, msg);
+            let result;
+            try {
+                result = await runCore();
+            } catch (firstErr) {
+                // 若遇到 401/403（如 no-referrer 反盗链站点或缺失 Referer 的脚本嗅探条目），自动翻转请求头模式透明重试一次
+                if (!ctx.aborted && !ctx.headerFlipped && msg.canFlipHeaderMode && isHttpForbiddenOrAuthError(firstErr)) {
+                    ctx.headerFlipped = true;
+                    await resetContextForRetry(ctx);
+                    const switched = await switchHeaderModeInBackground(taskId);
+                    if (switched && !ctx.aborted) {
+                        result = await runCore();
+                    } else {
+                        throw firstErr;
+                    }
+                } else {
+                    throw firstErr;
+                }
+            }
 
             if (ctx.aborted) {
                 await result.cleanup();
@@ -738,14 +854,18 @@
             });
         } catch (err) {
             const wasAborted = ctx.aborted;
+            const segsDone = ctx.completedSegments || 0;
             await abortAndCleanContext(ctx);
             activeTasks.delete(taskId);
             if (wasAborted) { return; }
 
+            // 若后台 Offscreen 在起步阶段（尚未成功拉下切片）仍遭遇 401/403，自动回退打开 m3u8.html 解析器页面（与原版行为兜底对齐）
+            const finalCode = err?.code || ((isHttpForbiddenOrAuthError(err) && segsDone < 2) ? "FALLBACK_PARSER" : "ERROR");
+
             chrome.runtime.sendMessage({
                 Message: "offscreenTaskFailed",
                 taskId,
-                code: err?.code || "ERROR",
+                code: finalCode,
                 error: String(err?.message || err)
             }, () => {
                 void chrome.runtime.lastError;

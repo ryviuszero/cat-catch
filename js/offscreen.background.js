@@ -82,18 +82,26 @@ async function ensureOffscreenDocument() {
     await offscreenCreatingPromise;
 }
 
-function buildHeaderEntries(rawHeaders, cookie, fallbackInitiator) {
+function buildHeaderEntries(rawHeaders, fallbackInitiator, mode = 0) {
     const map = new Map();
+    const hadCapturedReferer = Boolean(rawHeaders && typeof rawHeaders === "object" &&
+        Object.keys(rawHeaders).some(k => k.toLowerCase() === "referer" && rawHeaders[k]));
+
     if (rawHeaders && typeof rawHeaders === "object") {
         for (const [k, v] of Object.entries(rawHeaders)) {
             if (!k || v === undefined || v === null || v === "") { continue; }
-            map.set(k.toLowerCase(), { header: k, operation: "set", value: String(v) });
+            const lower = k.toLowerCase();
+            // mode === 1 且原始请求带了 Referer 时，模拟 m3u8.js autoReferer 尝试移除 Referer/Origin 重试反盗链无 Referer CDN
+            if (mode === 1 && hadCapturedReferer && (lower === "referer" || lower === "origin")) {
+                continue;
+            }
+            map.set(lower, { header: k, operation: "set", value: String(v) });
         }
     }
-    if (cookie) {
-        map.set("cookie", { header: "Cookie", operation: "set", value: String(cookie) });
-    }
-    if (!map.has("referer") && fallbackInitiator && /^https?:\/\//i.test(fallbackInitiator)) {
+
+    // mode === 0 严格遵循浏览器原始请求的真实请求头（不伪造 no-referrer 站点的 Referer，也不跨域名注入站点 Cookie）；
+    // mode === 1 且原始请求未带 Referer 时，模拟 m3u8.js autoReferer 用 initiator 补上 Referer + Origin 重试
+    if (mode === 1 && !hadCapturedReferer && fallbackInitiator && /^https?:\/\//i.test(fallbackInitiator)) {
         map.set("referer", { header: "Referer", operation: "set", value: fallbackInitiator });
         if (!map.has("origin")) {
             try {
@@ -101,11 +109,20 @@ function buildHeaderEntries(rawHeaders, cookie, fallbackInitiator) {
             } catch (_) { /* ignore */ }
         }
     }
+
+    // 显式 remove 未设置的 Referer / Origin（priority: 100），既防止泄露 Origin: chrome-extension://<id>，
+    // 又覆盖掉 popup.html 内联预览可能残留的低优先级 (priority: 50) Referer 规则
+    if (!map.has("referer")) {
+        map.set("referer", { header: "Referer", operation: "remove" });
+    }
+    if (!map.has("origin")) {
+        map.set("origin", { header: "Origin", operation: "remove" });
+    }
     return Array.from(map.values());
 }
 
 async function syncOffscreenTaskDnrRule(task) {
-    if (!task.headerEntries.length || !task.hosts.size || !chrome.declarativeNetRequest) {
+    if (!task.headerEntries.length || !chrome.declarativeNetRequest) {
         return;
     }
     if (!task.ruleId) {
@@ -118,10 +135,11 @@ async function syncOffscreenTaskDnrRule(task) {
     );
     const condition = {
         initiatorDomains: [chrome.runtime.id],
-        tabIds: [-1],
         resourceTypes: ["xmlhttprequest", "media", "other"]
     };
-    if (allValidRegistrableDomains) {
+    // 单任务运行时不限制 requestDomains，确保 .m3u8 / .ts 发生跨域名 302 重定向到边缘节点时请求头依然生效（与 m3u8.html 行为一致）；
+    // 仅在多任务并发时按域名隔离各自规则
+    if (offscreenTasks.size > 1 && allValidRegistrableDomains) {
         condition.requestDomains = hostList;
     }
     const rule = {
@@ -293,19 +311,28 @@ async function startOffscreenDownloadJob(payload) {
         try { hosts.add(new URL(payload.preferredAudioUrl).hostname); } catch (_) { /* ignore */ }
     }
 
-    const headerEntries = buildHeaderEntries(
-        primaryCached.requestHeaders,
-        primaryCached.cookie,
-        primaryCached.initiator || primaryCached.webUrl
+    const fallbackInitiator = primaryCached.initiator || primaryCached.webUrl || "";
+    const rawHeadersObj = primaryCached.requestHeaders && typeof primaryCached.requestHeaders === "object"
+        ? primaryCached.requestHeaders
+        : null;
+    const canFlipHeaderMode = Boolean(
+        (rawHeadersObj && Object.keys(rawHeadersObj).some(k => k.toLowerCase() === "referer" && rawHeadersObj[k])) ||
+        (fallbackInitiator && /^https?:\/\//i.test(fallbackInitiator))
     );
+    const headerEntries = buildHeaderEntries(rawHeadersObj, fallbackInitiator, 0);
 
     const task = {
         taskId,
         type: resolvedItems.length > 1 ? "merge" : "m3u8",
         tabId,
+        frameId: primaryCached.frameId ?? 0,
         requestId: primaryReqId,
         relatedRequestIds,
         primaryData: primaryCached,
+        rawHeadersObj,
+        fallbackInitiator,
+        headerMode: 0,
+        canFlipHeaderMode,
         rawFileName: payload.filename || primaryInput.downFileName || primaryCached.name || "",
         rawTitle: primaryCached.title || primaryInput.title || "",
         rawUrl: payload.preferredVariantUrl || primaryCached.url,
@@ -345,7 +372,8 @@ async function startOffscreenDownloadJob(payload) {
                     url: it.url,
                     mime: it.ump?.mime || it.type || "",
                     isM3u8: isM3U8(it),
-                    manifestText: it._m3u8Content || null
+                    manifestText: it._m3u8Content || null,
+                    manifestFinalUrl: it._m3u8FinalUrl || it.url
                 }))
             }, function () {
                 void chrome.runtime.lastError;
@@ -357,6 +385,8 @@ async function startOffscreenDownloadJob(payload) {
                 type: "m3u8",
                 url: primaryCached.url,
                 manifestText: primaryCached._m3u8Content || null,
+                manifestFinalUrl: primaryCached._m3u8FinalUrl || primaryCached.url,
+                canFlipHeaderMode,
                 preferredVariantUrl: payload.preferredVariantUrl || null,
                 preferredAudioUrl: payload.preferredAudioUrl || null,
                 thread: Number(G.M3u8Thread) || 6,
@@ -444,6 +474,41 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
             return true;
         }
         sendResponse({ ok: true });
+        return true;
+    }
+
+    // Offscreen Worker 遇到 401/403 时切换 Referer/Origin 模式自动重试（与 m3u8.js autoReferer 对齐）
+    if (Message.Message === "offscreenSwitchHeaderMode") {
+        const task = offscreenTasks.get(Message.taskId);
+        if (!task || !task.canFlipHeaderMode || task.headerMode === 1) {
+            sendResponse({ ok: false });
+            return true;
+        }
+        task.headerMode = 1;
+        task.headerEntries = buildHeaderEntries(task.rawHeadersObj, task.fallbackInitiator, 1);
+        syncOffscreenTaskDnrRule(task).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+        return true;
+    }
+
+    // Offscreen Worker 在新鲜拉取一次性 M3U8 返回 403/404 时，从原标签页缓存读取清单文本（与 m3u8.js getM3u8Cache 对齐）
+    if (Message.Message === "offscreenGetTabM3u8Cache") {
+        const task = offscreenTasks.get(Message.taskId);
+        if (!task || !task.tabId || task.tabId <= 0 || !chrome.tabs?.sendMessage) {
+            sendResponse({ ok: false });
+            return true;
+        }
+        chrome.tabs.sendMessage(
+            task.tabId,
+            { Message: "getM3u8Cache", url: Message.url },
+            { frameId: task.frameId ?? 0 },
+            function (resp) {
+                if (!chrome.runtime.lastError && resp && resp.success && resp.data) {
+                    sendResponse({ ok: true, text: resp.data, finalUrl: resp.finalUrl || Message.url });
+                    return;
+                }
+                sendResponse({ ok: false });
+            }
+        );
         return true;
     }
 

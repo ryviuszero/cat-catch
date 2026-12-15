@@ -310,11 +310,34 @@
         let conversionPromise = null;
         let activeConversion = null;
         let activeStaging = null;
+        let highestConsumedIndex = 0;
+
+        // 预估单轨最大数据包上限：显式传入 maximumPacketCount 可让 Mediabunny Mp4OutputFormat({ fastStart: "reserve" })
+        // 在 Conversion.init 阶段仅读取 index.m3u8 与 seg-0.ts，绝不跳读末尾切片导致与下载器滑窗背压死锁
+        const estimatedTotalSeconds = fragments.reduce((sum, f) => {
+            const d = Number(f?.duration);
+            return sum + (Number.isFinite(d) && d > 0.2 ? d : 6);
+        }, 0);
+        const estimatedMaxPackets = Math.min(
+            0x7fffffff,
+            Math.max(8192, Math.ceil(estimatedTotalSeconds * 120) + fragments.length * 96)
+        );
+
+        function advanceConsumedFloor(nextIdx) {
+            if (nextIdx > highestConsumedIndex) {
+                highestConsumedIndex = nextIdx;
+                if (onSegmentConsumed) {
+                    onSegmentConsumed(highestConsumedIndex);
+                }
+            }
+        }
 
         function resolveSegmentBytes(index) {
             if (aborted) {
                 return Promise.reject(new Error("Remux session aborted"));
             }
+            // 若解复用器请求到更靠后的切片，立即推进下载器滑窗基准，彻底杜绝滑窗等待死锁
+            advanceConsumedFloor(index);
             if (segmentEntries.has(index)) {
                 return Promise.resolve(segmentEntries.get(index));
             }
@@ -354,9 +377,7 @@
                     }
                 }
             }
-            if (onSegmentConsumed) {
-                onSegmentConsumed(currentIndex + 1);
-            }
+            advanceConsumedFloor(currentIndex + 1);
         }
 
         function buildPathedSource() {
@@ -379,7 +400,7 @@
             });
         }
 
-        async function runConversionPipeline(useMkvFallback = false) {
+        async function runConversionPipeline(useMkvFallback = false, useFragmentedMp4 = false) {
             const outExt = useMkvFallback ? "mkv" : (onlyAudio ? "m4a" : "mp4");
             const outMime = useMkvFallback ? "video/x-matroska" : (onlyAudio ? "audio/mp4" : "video/mp4");
             const staging = await createStagingTarget(outExt, outMime);
@@ -391,10 +412,13 @@
             });
 
             try {
+                const useReserveFastStart = !useMkvFallback && !useFragmentedMp4 && staging.isOpfs;
                 const format = useMkvFallback
                     ? new MB.MkvOutputFormat()
                     : new MB.Mp4OutputFormat({
-                        fastStart: staging.isOpfs ? "reserve" : "in-memory"
+                        fastStart: useFragmentedMp4
+                            ? "fragmented"
+                            : (staging.isOpfs ? "reserve" : "in-memory")
                     });
                 const output = new MB.Output({
                     format,
@@ -408,6 +432,12 @@
                 };
                 if (onlyAudio) {
                     convOpts.video = { discard: true };
+                    if (useReserveFastStart) {
+                        convOpts.audio = { maximumPacketCount: estimatedMaxPackets };
+                    }
+                } else if (useReserveFastStart) {
+                    convOpts.video = { maximumPacketCount: estimatedMaxPackets };
+                    convOpts.audio = { maximumPacketCount: estimatedMaxPackets };
                 }
 
                 const conv = await MB.Conversion.init(convOpts);
@@ -419,7 +449,7 @@
                     activeStaging = null;
                     if (!useMkvFallback) {
                         input.dispose();
-                        return runConversionPipeline(true);
+                        return runConversionPipeline(true, false);
                     }
                     keepRawFallback = true;
                     throw new Error("No compatible media tracks to mux (" + reasons + ")");
