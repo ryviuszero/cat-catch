@@ -677,13 +677,18 @@
         try {
             const perItemProgress = new Array(items.length).fill(0);
             const perItemBytes = new Array(items.length).fill(0);
+            const perItemTotals = new Array(items.length).fill(0);
             let lastEmit = 0;
             const emitOverall = (force = false) => {
                 const now = Date.now();
                 if (!force && now - lastEmit < 180) { return; }
                 lastEmit = now;
-                const avg = perItemProgress.reduce((s, v) => s + v, 0) / items.length;
                 downloadedBytes = perItemBytes.reduce((s, v) => s + v, 0);
+                const knownTotal = perItemTotals.reduce((s, v) => s + v, 0);
+                const allTotalsKnown = perItemTotals.every(v => v > 0) && knownTotal > 0;
+                const avg = allTotalsKnown
+                    ? Math.min(1, downloadedBytes / knownTotal)
+                    : perItemProgress.reduce((s, v) => s + v, 0) / items.length;
                 sendProgress(ctx.taskId, {
                     phase: "downloading",
                     percent: Math.min(95, Math.round(avg * 94)),
@@ -696,7 +701,7 @@
                     const r = await downloadMediaPlaylist(ctx, item.url, null, {
                         fallbackText: item.manifestText || null,
                         fallbackFinalUrl: item.manifestFinalUrl || item.url,
-                        thread: 4,
+                        thread: 8,
                         onlyAudio: false,
                         onProgressRatio(ratio, bytes) {
                             perItemProgress[idx] = ratio;
@@ -715,6 +720,7 @@
                     down.on("itemProgress", function (_frag, done, received, totalLen) {
                         perItemBytes[idx] = received || perItemBytes[idx];
                         if (totalLen > 0) {
+                            perItemTotals[idx] = totalLen;
                             perItemProgress[idx] = Math.min(1, received / totalLen);
                         } else if (done) {
                             perItemProgress[idx] = 1;
@@ -727,7 +733,12 @@
                     });
                     down.on("allCompleted", function (buffers) {
                         ctx.downloaders.delete(down);
+                        ctx.completedSegments = (ctx.completedSegments || 0) + 1;
                         perItemProgress[idx] = 1;
+                        if (buffers[0]?.byteLength) {
+                            perItemBytes[idx] = buffers[0].byteLength;
+                            perItemTotals[idx] = buffers[0].byteLength;
+                        }
                         emitOverall(true);
                         resolve(new Blob([buffers[0]], { type: item.mime || "application/octet-stream" }));
                     });

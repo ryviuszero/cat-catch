@@ -117,8 +117,9 @@ function videoFloatGetData(sender) {
     result.total = list.length;
     result.data = list.slice(-VIDEO_FLOAT_MAX).map(function (item) {
         let name = item.name;
+        const effectiveTitle = item.videoTitle || item.title;
         if (isEmpty(name)) {
-            name = (item.title ?? "NULL") + "." + item.ext;
+            name = (effectiveTitle ?? "NULL") + "." + item.ext;
         } else {
             try { name = decodeURIComponent(name); } catch (e) { }
         }
@@ -129,7 +130,8 @@ function videoFloatGetData(sender) {
             ext: item.ext,
             type: item.type,
             size: item.size,
-            title: item.title,
+            title: effectiveTitle,
+            videoTitle: item.videoTitle || undefined,
             isRegex: !!item.isRegex,
             getTime: item.getTime,
             parsing: videoFloatParsing(item),
@@ -139,6 +141,11 @@ function videoFloatGetData(sender) {
             thumbnail: item.thumbnail || undefined,
             duration: Number(item.hlsInfo?.duration || item.duration) || 0,
             isActiveVideo: Boolean(item._isActiveVideo),
+            isAuxProbeClip: Boolean(item.isAuxProbeClip),
+            splitAv: item.splitAv ? {
+                audioUrl: item.splitAv.audioUrl,
+                audioSize: item.splitAv.audioSize || 0
+            } : undefined,
             hlsInfo: item.hlsInfo ? {
                 isMaster: Boolean(item.hlsInfo.isMaster),
                 isLive: Boolean(item.hlsInfo.isLive),
@@ -186,8 +193,8 @@ function videoFloatMergeable(data) {
  */
 function videoFloatData(info) {
     const data = { ...info };
-    data._title = data.title;
-    data.title = stringModify(data.title);
+    data._title = data.videoTitle || data.title;
+    data.title = stringModify(data._title);
     if (isEmpty(data.name)) {
         data.name = data.title + '.' + data.ext;
     } else {
@@ -198,11 +205,11 @@ function videoFloatData(info) {
     Object.defineProperty(data, "downFileName", {
         get() {
             return buildSmartMediaFilename({
-                title: data._title || data.title,
+                title: data.videoTitle || data._title || data.title,
                 name: data.name,
                 url: data.url,
                 ext: data.ext || "mp4",
-                preferTitle: Boolean(data.parsing == "m3u8" || data.parsing == "mpd" || data.ump)
+                preferTitle: Boolean(data.parsing == "m3u8" || data.parsing == "mpd" || data.ump || data.splitAv)
             });
         },
         configurable: true
@@ -283,7 +290,7 @@ function videoFloatDownload(data, tabId, batch = false) {
         }
         return videoFloatProtocol(url, tabId);
     }
-    if (G.m3u8AutoDown && data.parsing == "m3u8") {
+    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl)) {
         if (typeof canUseOffscreenRemux === "function" && canUseOffscreenRemux()) {
             startOffscreenDownloadJob({
                 tabId: tabId,
@@ -294,6 +301,10 @@ function videoFloatDownload(data, tabId, batch = false) {
                 batch: batch
             });
             return { ok: true, offscreen: true, message: i18n.videoFloatDownloadStarted };
+        }
+        if (data.splitAv?.audioUrl) {
+            videoFloatCatDownload([data, { requestId: data.splitAv.audioRequestId, url: data.splitAv.audioUrl, tabId }], { ffmpeg: "merge" });
+            return { ok: true, message: i18n.hasSent };
         }
         openParser(data, batch ? { autoDown: true, autoClose: true } : { autoDown: true });
         return { ok: true, message: i18n.hasSent };

@@ -58,10 +58,11 @@ let checkboxState = true;
 
 // 生成资源DOM
 function AddMedia(data, currentTab = true) {
-  data._title = data.title;
-  data.title = stringModify(data.title);
+  data._rawNameEmpty = isEmpty(data.name);
+  data._title = data.videoTitle || data.title;
+  data.title = stringModify(data._title);
   //文件名
-  data.name = isEmpty(data.name) ? data.title + '.' + data.ext : decodeName(data.name);
+  data.name = data._rawNameEmpty ? data.title + '.' + data.ext : decodeName(data.name);
   //截取文件名长度
   let trimName = data.name;
   if (data.name && data.name.length >= 50 && !_tabId) {
@@ -75,11 +76,11 @@ function AddMedia(data, currentTab = true) {
   Object.defineProperty(data, "downFileName", {
     get() {
       return buildSmartMediaFilename({
-        title: data._title || data.title,
+        title: data.videoTitle || data._title || data.title,
         name: data.name,
         url: data.url,
         ext: data.ext || "mp4",
-        preferTitle: Boolean(data.parsing == "m3u8" || data.parsing == "mpd" || data.ump)
+        preferTitle: Boolean(data.parsing == "m3u8" || data.parsing == "mpd" || data.ump || data.splitAv)
       });
     },
     configurable: true
@@ -123,6 +124,7 @@ function AddMedia(data, currentTab = true) {
                 <img src="img/regex.png" class="regex ${data.isRegex ? "" : "hide"}" title="${i18n.regexTitle}"/>
                 <span class="group">${data.group && G.showGroup ? `[${escapeHtml(data.group)}]` : ""}</span>
                 <span class="name ${data.parsing || data.isRegex || data.tabId == -1 ? "bold" : ""}">${escapeHtml(trimName)}</span>
+                <span class="active-video-badge hide"></span>
                 <select class="quality-select hide" title="${i18n.resolution || "Quality"}"></select>
                 <span class="duration-badge hide"></span>
                 <span class="offscreen-status hide"></span>
@@ -221,6 +223,9 @@ function AddMedia(data, currentTab = true) {
         }
         hls.on(Hls.Events.FRAG_LOADED, onFragLoaded);
       } else if (data.isPlay) {
+        if (data.splitAv?.audioUrl) {
+          mediaInfo.append(`<br><b>${escapeHtml(i18n.splitAvMergedHint || "Split video + audio · Merged on download")}</b>`);
+        }
         setRequestHeaders(data.requestHeaders, function () {
           preview.attr("src", data.url);
         });
@@ -378,7 +383,7 @@ function AddMedia(data, currentTab = true) {
       }
       Tips(i18n.blobM3u8DLError, 1500);
     }
-    if (G.m3u8AutoDown && data.parsing == "m3u8") {
+    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl)) {
       if (!G.isFirefox) {
         if (data._offscreenTaskId) {
           chrome.runtime.sendMessage({
@@ -389,6 +394,10 @@ function AddMedia(data, currentTab = true) {
           return false;
         }
         startPopupOffscreenDownload(data, false);
+        return false;
+      }
+      if (data.splitAv?.audioUrl) {
+        catDownload([data, { requestId: data.splitAv.audioRequestId, url: data.splitAv.audioUrl }], { ffmpeg: "merge" });
         return false;
       }
       openParser(data, { autoDown: true });
@@ -658,9 +667,13 @@ $('#DownFile').click(function () {
       chrome.tabs.create({ url: url });
       continue;
     }
-    if (G.m3u8AutoDown && data.parsing == "m3u8") {
+    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl)) {
       if (!G.isFirefox) {
         startPopupOffscreenDownload(data, true);
+        continue;
+      }
+      if (data.splitAv?.audioUrl) {
+        catDownload([data, { requestId: data.splitAv.audioRequestId, url: data.splitAv.audioUrl }], { ffmpeg: "merge" });
         continue;
       }
       openParser(data, { autoDown: true, autoClose: true });
@@ -894,8 +907,18 @@ $("#popup").click(function () {
   });
 });
 $("#currentPage").click(function () {
-  chrome.tabs.query({ active: true, currentWindow: false }, function (tabs) {
-    chrome.tabs.update({ url: `popup.html?tabId=${tabs[0].id}${_type ? "&type=" + _type : ""}` });
+  if (typeof resolveActiveWebTab === "function") {
+    resolveActiveWebTab(function (tabId) {
+      if (tabId > 0) {
+        chrome.tabs.update({ url: `popup.html?tabId=${tabId}${_type ? "&type=" + _type : ""}` });
+      }
+    });
+    return;
+  }
+  chrome.tabs.query({ active: true, lastFocusedWindow: true }, function (tabs) {
+    if (tabs?.[0]?.id) {
+      chrome.tabs.update({ url: `popup.html?tabId=${tabs[0].id}${_type ? "&type=" + _type : ""}` });
+    }
   });
 });
 
@@ -955,9 +978,21 @@ async function getPageDOM() {
   }
 }
 // 一些需要等待G变量加载完整的操作
+let popupInitStarted = false;
 const interval = setInterval(async function () {
-  if (!G.initSyncComplete || !G.initLocalComplete || !G.tabId) { return; }
+  if (!G.initSyncComplete || !G.initLocalComplete || (!_tabId && !G.tabIdResolved)) { return; }
+  if (popupInitStarted) { return; }
+  popupInitStarted = true;
   clearInterval(interval);
+
+  if (!_tabId && !(G.tabId > 0) && typeof resolveActiveWebTab === "function") {
+    await new Promise((resolve) => {
+      resolveActiveWebTab(function (resolvedId) {
+        if (resolvedId > 0) { G.tabId = resolvedId; }
+        resolve();
+      });
+    });
+  }
 
   if (G.popup && !_tabId) {
     $("#popup").click();
@@ -1069,7 +1104,7 @@ const interval = setInterval(async function () {
       sendResponse("OK");
       return true;
     }
-    // 更新资源（UMP 轨道进度、HLS Master/子清单拓扑聚合、#EXTINF 时长、视频封面缩略图）
+    // 更新资源（UMP 轨道进度、HLS/分离流拓扑聚合、#EXTINF 时长、单视频文案标题、视频封面缩略图）
     if (Message.Message == "popupUpdateData") {
       for (const [isCur, list] of allData.entries()) {
         const data = list.get(Message.data.requestId);
@@ -1078,9 +1113,21 @@ const interval = setInterval(async function () {
         if (Message.data.ump) { data.ump = Message.data.ump; }
         if (Message.data.size) { data._size = Message.data.size; }
         if (Message.data.hlsInfo) { data.hlsInfo = Message.data.hlsInfo; }
+        if (Message.data.splitAv) { data.splitAv = Message.data.splitAv; }
+        if (Message.data.isAuxProbeClip !== undefined) { data.isAuxProbeClip = Message.data.isAuxProbeClip; }
         if (Message.data.thumbnail) { data.thumbnail = Message.data.thumbnail; }
         if (Message.data.duration) { data.duration = Message.data.duration; }
-        if (Message.data._isActiveVideo) { data._isActiveVideo = true; }
+        if (Message.data.videoTitle) {
+          data.videoTitle = Message.data.videoTitle;
+          data._title = Message.data.videoTitle;
+          data.title = stringModify(data._title);
+          if (data._rawNameEmpty) {
+            data.name = data.title + "." + data.ext;
+          }
+        }
+        if (Message.data._isActiveVideo !== undefined) {
+          data._isActiveVideo = Boolean(Message.data._isActiveVideo);
+        }
         if (Message.data._m3u8Content) { data._m3u8Content = Message.data._m3u8Content; }
         syncMediaCardMetadata(data);
         umpRefresh(data);
@@ -1139,20 +1186,22 @@ const interval = setInterval(async function () {
   observer.observe($down[0], { childList: true, subtree: true, attributes: true });
   setTimeout(updateDownHeight, 500);
   // 疑似密钥
-  chrome.webNavigation.getAllFrames({ tabId: G.tabId }, function (frames) {
-    if (!frames) { return; }
-    for (let frame of frames) {
-      chrome.tabs.sendMessage(G.tabId, { Message: "getKey" }, { frameId: frame.frameId }, function (result) {
-        if (chrome.runtime.lastError || !result || result.length == 0) { return; }
-        $("#maybeKeyTab").show();
-        for (let key of result) {
-          $maybeKey.append(AddKey(key));
-        }
-        $("#maybeKeyCopy").before($maybeKey);
-        UItoggle();
-      });
-    }
-  });
+  if (G.tabId > 0) {
+    chrome.webNavigation.getAllFrames({ tabId: G.tabId }, function (frames) {
+      if (chrome.runtime.lastError || !frames) { return; }
+      for (let frame of frames) {
+        chrome.tabs.sendMessage(G.tabId, { Message: "getKey" }, { frameId: frame.frameId }, function (result) {
+          if (chrome.runtime.lastError || !result || result.length == 0) { return; }
+          $("#maybeKeyTab").show();
+          for (let key of result) {
+            $maybeKey.append(AddKey(key));
+          }
+          $("#maybeKeyCopy").before($maybeKey);
+          UItoggle();
+        });
+      }
+    });
+  }
 
   // 是否屏蔽网站
   chrome.runtime.sendMessage(chrome.runtime.id, { Message: "damnUrlHas" }, function (response) {
@@ -1178,6 +1227,21 @@ function syncMediaCardMetadata(data) {
     $thumb.removeClass("hide");
   } else {
     $thumb.addClass("hide");
+  }
+
+  if (data._rawNameEmpty && data.videoTitle) {
+    let trimName = data.name;
+    if (trimName && trimName.length >= 50 && !_tabId) {
+      trimName = trimName.substr(0, 20) + "..." + trimName.substr(-30);
+    }
+    data.html.find(".name").text(trimName).attr("title", data.name);
+  }
+
+  const $activeBadge = data.html.find(".active-video-badge");
+  if (data._isActiveVideo) {
+    $activeBadge.text(i18n.activeVideoBadge || "PLAYING").removeClass("hide");
+  } else {
+    $activeBadge.addClass("hide").text("");
   }
 
   const $select = data.html.find(".quality-select");
@@ -1255,6 +1319,7 @@ function reconcileShortClipsDrawer() {
   const hasPrimary = items.some(d => {
     const dur = Number(d.hlsInfo?.duration || d.duration) || 0;
     if (d.hlsInfo?.isMaster || d.hlsInfo?.isLive || dur >= 20) { return true; }
+    if (!d.isAuxProbeClip && (Boolean(d.splitAv?.audioUrl) || Boolean(d._isActiveVideo))) { return true; }
     if (!isM3U8(d) && !isPicture(d) && !isJSON(d) && ((Number(d._size) || 0) >= 2 * 1024 * 1024 || dur >= 20)) {
       return true;
     }
@@ -1265,8 +1330,8 @@ function reconcileShortClipsDrawer() {
   for (const d of items) {
     if (!d.html) { continue; }
     const dur = Number(d.hlsInfo?.duration || d.duration) || 0;
-    const isShort = hasPrimary && isM3U8(d) && !d.hlsInfo?.isMaster && !d.hlsInfo?.isLive &&
-      dur > 0 && dur < 20 && !d._isActiveVideo;
+    const isShortM3u8 = isM3U8(d) && !d.hlsInfo?.isMaster && !d.hlsInfo?.isLive && dur > 0 && dur < 20;
+    const isShort = hasPrimary && !d._isActiveVideo && (isShortM3u8 || Boolean(d.isAuxProbeClip));
 
     if (isShort) {
       shortCount++;

@@ -206,6 +206,10 @@
             color: var(--size-color); background: rgb(128 128 128 / 14%); white-space: nowrap;
         }
         .duration-badge.live { color: #fff; background: #dc2626; }
+        .active-video-badge {
+            flex: none; margin-right: 4px; padding: 1px 4px; border-radius: 3px;
+            font-size: 11px; font-weight: bold; color: #fff; background: #16a34a; white-space: nowrap;
+        }
         .short-clips-drawer { margin-top: 3px; padding: 2px 4px; border-radius: 4px; border: 1px dashed var(--border-color); }
         .folded-suburls { margin: 4px 0; padding: 3px 5px; border-radius: 3px; background: var(--background-color-two); font-size: 11px; }
         .folded-suburl-item { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
@@ -560,8 +564,12 @@
     /******************** 浮窗 ********************/
     function ensureHost() {
         if (host) {
-            // 页面重写了 DOM 重新挂上
-            !host.isConnected && document.documentElement && document.documentElement.appendChild(host);
+            // 页面重写了 DOM 重新挂上；若站点弹窗后来插入了同级 z-index:2147483647 容器，将浮窗保持在根节点末尾以防被遮挡
+            if (!host.isConnected && document.documentElement) {
+                document.documentElement.appendChild(host);
+            } else if (document.documentElement && host.parentNode === document.documentElement && document.documentElement.lastElementChild !== host) {
+                document.documentElement.appendChild(host);
+            }
             return;
         }
         host = h("cat-catch-float");
@@ -957,10 +965,15 @@
         heading.appendChild(row.thumb);
 
         item.isRegex && heading.appendChild(img("regex", "regex", i18n("regexTitle")));
-        const name = h("span", item.parsing || item.isRegex ? "name bold" : "name", item.name);
+        const name = h("span", item.parsing || item.isRegex || item.splitAv ? "name bold" : "name", item.name);
         name.title = item.name;
         heading.appendChild(name);
+        row.nameEl = name;
         row.heading = heading;
+
+        row.activeBadge = h("span", "active-video-badge");
+        row.activeBadge.style.display = "none";
+        heading.appendChild(row.activeBadge);
 
         row.qualitySelect = h("select", "quality-select");
         row.qualitySelect.style.display = "none";
@@ -1048,6 +1061,9 @@
             }
             const mime = item.capture?.mime || item.type;
             mime && addInfo(row, "MIME", mime);
+            if (item.splitAv?.audioUrl) {
+                addInfo(row, i18n("splitAvMergedHint"));
+            }
             const more = h("div", "moreButton");
             // 二维码 点击显示 / 隐藏
             row.qrcode = h("div", "qrcodeBox");
@@ -1196,6 +1212,19 @@
                 row.thumb.style.display = "";
             } else {
                 row.thumb.style.display = "none";
+            }
+        }
+        if (row.nameEl && row.nameEl.textContent !== item.name) {
+            row.nameEl.textContent = item.name;
+            row.nameEl.title = item.name;
+        }
+        if (row.activeBadge) {
+            if (item.isActiveVideo) {
+                row.activeBadge.textContent = i18n("activeVideoBadge");
+                row.activeBadge.style.display = "";
+            } else {
+                row.activeBadge.style.display = "none";
+                row.activeBadge.textContent = "";
             }
         }
         if (row.qualitySelect) {
@@ -1379,12 +1408,12 @@
     function render(float) {
         const rawOwn = float.own;
         const other = float.other;
-        const hasPrimaryOwn = rawOwn.some(it => it.hlsInfo?.isMaster || it.hlsInfo?.isLive || (Number(it.duration) >= 20) || (it.parsing != "m3u8" && (it.size || 0) >= 2 * 1024 * 1024));
+        const hasPrimaryOwn = rawOwn.some(it => it.hlsInfo?.isMaster || it.hlsInfo?.isLive || (!it.isAuxProbeClip && (Boolean(it.splitAv?.audioUrl) || Boolean(it.isActiveVideo))) || (Number(it.duration) >= 20) || (it.parsing != "m3u8" && (it.size || 0) >= 2 * 1024 * 1024));
         const own = [];
         const shortOwn = [];
         for (const it of rawOwn) {
-            const isShort = hasPrimaryOwn && it.parsing == "m3u8" && !it.hlsInfo?.isMaster && !it.hlsInfo?.isLive &&
-                (it.duration > 0 && it.duration < 20) && !it.isActiveVideo;
+            const isShortM3u8 = it.parsing == "m3u8" && !it.hlsInfo?.isMaster && !it.hlsInfo?.isLive && (it.duration > 0 && it.duration < 20);
+            const isShort = hasPrimaryOwn && !it.isActiveVideo && (isShortM3u8 || Boolean(it.isAuxProbeClip));
             if (isShort) {
                 shortOwn.push(it);
             } else {
@@ -1406,10 +1435,15 @@
         // 页面内解码得到的轨道或 HLS 拓扑聚合更新后内容会变 把元信息签名也算进去
         const sign = item => [
             item.key,
+            item.name || "",
             item.capture ? item.url : "",
             item.thumbnail ? "T" : "",
+            item.isActiveVideo ? "A" : "",
+            item.splitAv ? "S" : "",
             item.duration || 0,
+            item.size || 0,
             item.hlsInfo?.variants?.length || 0,
+            item.hlsInfo?.subPlaylists?.length || 0,
             item.hlsInfo?.isLive ? "L" : ""
         ].join("\t");
         const signature = shownOwn.map(sign).join("\n") + "\n\n" + shownOther.map(sign).join("\n") + "\n\n" + shownShort.map(sign).join("\n") + "\n\n" + own.length + "/" + other.length + "/" + shortOwn.length;
@@ -1699,6 +1733,9 @@
     function onMediaEvent(event) {
         const media = event.target;
         if (!media || (media.tagName != "VIDEO" && media.tagName != "AUDIO")) { return; }
+        if (event.type == "emptied") {
+            onLoadStart(event);
+        }
         setTimeout(update, 0);
     }
 

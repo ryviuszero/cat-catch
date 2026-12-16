@@ -363,7 +363,32 @@ async function startOffscreenDownloadJob(payload) {
         return { ok: false, fallbackRequired: true };
     }
 
-    const resolvedItems = items.map(it => findCachedItem(tabId, it.requestId, it.url) || it);
+    let resolvedItems = items.map(it => findCachedItem(tabId, it.requestId, it.url) || it);
+
+    // 单条音视频分离视频流（如 /media-video-avc1/ 已自动折叠独立音轨 splitAv，或缓存中存在同组音轨）一键下载时自动扩展为双轨无损混流
+    if (resolvedItems.length === 1) {
+        if (primaryCached.splitAv?.audioUrl) {
+            resolvedItems = [
+                primaryCached,
+                {
+                    requestId: primaryCached.splitAv.audioRequestId || `${primaryReqId}_audio`,
+                    url: primaryCached.splitAv.audioUrl,
+                    type: primaryCached.splitAv.audioMime || "audio/mp4",
+                    requestHeaders: primaryCached.splitAv.audioRequestHeaders || primaryCached.requestHeaders || null
+                }
+            ];
+        } else if (primaryCached.splitTrack?.role === "video" && tabId > 0 && Array.isArray(cacheData[tabId])) {
+            const pairedAudio = cacheData[tabId].find(it =>
+                it && it.requestId !== primaryCached.requestId &&
+                typeof canPairSplitAvItems === "function" &&
+                canPairSplitAvItems(primaryCached, it)
+            );
+            if (pairedAudio) {
+                resolvedItems = [primaryCached, pairedAudio];
+            }
+        }
+    }
+
     const taskId = `off_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const relatedRequestIds = resolvedItems.map(it => String(it.requestId || "")).filter(Boolean);
     if (!relatedRequestIds.includes(primaryReqId)) {
@@ -396,7 +421,7 @@ async function startOffscreenDownloadJob(payload) {
     );
     const headerEntries = buildHeaderEntries(rawHeadersObj, fallbackInitiator, 0);
 
-    // 实时读取当前标签页最新标题（适配 SPA 切集后 document.title 动态更新）
+    // 优先使用页面单视频专属描述标题（如信息流/弹窗轮播中的当前视频文案），其次实时读取当前标签页标题
     let liveTabTitle = "";
     if (tabId > 0 && chrome.tabs?.get) {
         try {
@@ -404,9 +429,11 @@ async function startOffscreenDownloadJob(payload) {
             if (tabObj?.title) { liveTabTitle = tabObj.title; }
         } catch (_) { /* ignore */ }
     }
-    const bestTitle = (liveTabTitle && liveTabTitle !== "NULL")
-        ? liveTabTitle
-        : (primaryCached._title || primaryCached.title || primaryInput._title || primaryInput.title || "");
+    const specificVideoTitle = primaryCached.videoTitle || primaryInput.videoTitle || "";
+    const bestTitle = specificVideoTitle ||
+        ((liveTabTitle && liveTabTitle !== "NULL")
+            ? liveTabTitle
+            : (primaryCached._title || primaryCached.title || primaryInput._title || primaryInput.title || ""));
 
     const task = {
         taskId,
@@ -457,6 +484,7 @@ async function startOffscreenDownloadJob(payload) {
                 Message: "offscreenRunTask",
                 taskId,
                 type: "merge",
+                canFlipHeaderMode,
                 onlyAudio: Boolean(payload.onlyAudio || G.M3u8OnlyAudio),
                 items: resolvedItems.map(it => ({
                     url: it.url,
@@ -687,7 +715,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         const tabId = task.tabId;
         const code = Message.code;
 
-        if (code === "LIVE_HLS" || code === "FALLBACK_PARSER") {
+        if (code === "LIVE_HLS" || (code === "FALLBACK_PARSER" && task.type === "m3u8")) {
             task.status = "done";
             broadcastOffscreenState(task);
             releaseOffscreenTask(task.taskId, false);

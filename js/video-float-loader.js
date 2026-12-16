@@ -53,11 +53,13 @@
                 chrome.runtime.sendMessage({ Message: "videoFloatInject" }, function (ok) {
                     void chrome.runtime.lastError;
                     injecting = false;
-                    if (ok || window.catCatchVideoFloat) {
+                    if (ok === true || window.catCatchVideoFloat) {
                         injected = true;
                         stopObserver();
                         document.removeEventListener("loadedmetadata", onMediaSignal, true);
                         document.removeEventListener("play", onMediaSignal, true);
+                    } else if (ok === "error" && !injected) {
+                        setTimeout(requestFullFloat, 250);
                     }
                 });
             });
@@ -84,6 +86,7 @@
     }
 
     document.addEventListener("loadstart", recordLoadStart, true);
+    document.addEventListener("emptied", recordLoadStart, true);
     document.addEventListener("loadedmetadata", onMediaSignal, true);
     document.addEventListener("play", onMediaSignal, true);
 

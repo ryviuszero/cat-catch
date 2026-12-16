@@ -326,8 +326,8 @@
         }
     }
 
-    // 零网络请求 <video> 封面缩略图自动提取（跳过纯黑起播帧，跨域受限时回退 poster）
-    const capturedVideoState = new WeakMap(); // video -> { src: string, hasNonBlack: boolean, attempts: number }
+    // 零网络请求 <video> 封面缩略图与 SPA 单视频标题提取（跳过纯黑起播帧，跨域受限时回退 poster / 容器封面图）
+    const capturedVideoState = new WeakMap(); // video -> { src, hasNonBlack, hasReportedAny, attempts, lastPlayAt, caption, poster }
     let thumbCanvas = null;
 
     function safeRuntimeSend(payload) {
@@ -339,76 +339,208 @@
         } catch (_) { /* context invalidated */ }
     }
 
-    function tryCaptureVideoCover(video) {
+    function getSingleVideoSlideRoot(video, maxDepth = 6) {
+        let node = video.parentElement;
+        let best = video.parentElement || video;
+        let depth = 0;
+        while (node && node !== document.body && node !== document.documentElement && depth < maxDepth) {
+            const vids = node.getElementsByTagName("video");
+            if (vids.length > 1) {
+                break;
+            }
+            best = node;
+            node = node.parentElement;
+            depth++;
+        }
+        return best;
+    }
+
+    function extractBgImageUrl(el) {
+        if (!el || el.nodeType !== 1) { return ""; }
+        const inlineBg = el.style?.backgroundImage || "";
+        const raw = inlineBg && inlineBg !== "none" ? inlineBg : (window.getComputedStyle ? window.getComputedStyle(el).backgroundImage : "");
+        if (!raw || raw === "none") { return ""; }
+        const m = /url\(["']?(https?:\/\/[^"')]+)["']?\)/i.exec(raw);
+        return m && m[1] ? m[1] : "";
+    }
+
+    function extractNearbyPosterUrl(video) {
+        if (video.poster && /^https?:\/\//i.test(video.poster)) {
+            return video.poster;
+        }
+        const root = getSingleVideoSlideRoot(video, 6);
+        if (!root || !root.querySelectorAll) { return ""; }
+
+        const imgs = root.querySelectorAll("img");
+        for (const img of imgs) {
+            const src = img.currentSrc || img.src || "";
+            if (!/^https?:\/\//i.test(src)) { continue; }
+            const cls = `${img.className || ""} ${img.alt || ""} ${img.getAttribute("data-e2e") || ""}`.toLowerCase();
+            if (/avatar|icon|logo|emoji|qrcode/.test(cls)) { continue; }
+            const w = img.naturalWidth || img.width || img.clientWidth || 0;
+            const h = img.naturalHeight || img.height || img.clientHeight || 0;
+            if (w >= 120 || h >= 120 || /poster|cover|thumb/.test(cls)) {
+                return src;
+            }
+        }
+
+        const bgCandidates = [root, ...Array.from(root.querySelectorAll('[style*="background"], [class*="poster"], [class*="cover"]')).slice(0, 12)];
+        for (const el of bgCandidates) {
+            const cls = String(el.className || "").toLowerCase();
+            if (/avatar|icon|logo/.test(cls)) { continue; }
+            const bgUrl = extractBgImageUrl(el);
+            if (bgUrl) { return bgUrl; }
+        }
+        return "";
+    }
+
+    function cleanExtractedCaption(raw) {
+        if (!raw || typeof raw !== "string") { return ""; }
+        let txt = raw
+            .replace(/[\r\n\t]+/g, " ")
+            .replace(/\s*\.\.\.\s*展开\s*$/u, "")
+            .replace(/\s*展开\s*$/u, "")
+            .replace(/\s{2,}/g, " ")
+            .trim();
+        if (txt.length < 2) { return ""; }
+        if (txt.length > 80) {
+            txt = txt.slice(0, 80).trim();
+        }
+        return txt;
+    }
+
+    function extractNearbyVideoCaption(video) {
+        const slideRoot = getSingleVideoSlideRoot(video, 7);
+        const captionSelectors = [
+            '[data-e2e="video-desc"]',
+            '[data-e2e="detail-video-info"]',
+            '[class*="video-info-detail"] [class*="title"]',
+            '[class*="video-desc"]',
+            '[class*="videoDesc"]',
+            'h1'
+        ];
+        const roots = [slideRoot, document];
+        for (const scope of roots) {
+            if (!scope || !scope.querySelectorAll) { continue; }
+            for (const sel of captionSelectors) {
+                const nodes = scope.querySelectorAll(sel);
+                for (const el of nodes) {
+                    // 若在全局 document 查找，必须确保该描述元素可见且与当前播放视频同处可视区
+                    if (scope === document) {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width < 40 || rect.height < 10 || rect.bottom < 0 || rect.top > window.innerHeight) {
+                            continue;
+                        }
+                    }
+                    const cleaned = cleanExtractedCaption(el.textContent || "");
+                    if (cleaned) {
+                        return cleaned;
+                    }
+                }
+            }
+        }
+        return cleanExtractedCaption(video.getAttribute("aria-label") || video.title || "");
+    }
+
+    function getLatestVideoLoadAt(video) {
+        const times = window.__catCatchMediaLoadTimes && typeof window.__catCatchMediaLoadTimes.get === "function"
+            ? window.__catCatchMediaLoadTimes.get(video)
+            : null;
+        return Array.isArray(times) && times.length ? times[times.length - 1] : 0;
+    }
+
+    function tryCaptureVideoCover(video, eventType = "") {
         if (!video || video.tagName !== "VIDEO") { return; }
         if (!chrome.runtime || !chrome.runtime.id) { return; }
         const src = video.currentSrc || video.src || "";
         let st = capturedVideoState.get(video);
         if (!st || st.src !== src) {
-            st = { src, hasNonBlack: false, hasReportedAny: false, attempts: 0 };
+            st = { src, hasNonBlack: false, hasReportedAny: false, attempts: 0, lastPlayAt: 0, caption: "", poster: "" };
             capturedVideoState.set(video, st);
         }
-        if (st.hasNonBlack || st.attempts >= 5) { return; }
 
-        const vw = video.videoWidth || 0;
-        const vh = video.videoHeight || 0;
-        if (video.readyState >= 2 && vw >= 64 && vh >= 36) {
-            st.attempts++;
-            try {
-                if (!thumbCanvas) {
-                    thumbCanvas = document.createElement("canvas");
-                }
-                const tw = 96;
-                const th = Math.max(36, Math.min(96, Math.round(tw * vh / vw)));
-                thumbCanvas.width = tw;
-                thumbCanvas.height = th;
-                const ctx = thumbCanvas.getContext("2d", { willReadFrequently: true });
-                ctx.drawImage(video, 0, 0, tw, th);
+        const isPlaySignal = eventType === "play" || (!video.paused && !st.lastPlayAt);
+        if (!video.paused || isPlaySignal) {
+            st.caption = extractNearbyVideoCaption(video) || st.caption;
+        }
+        const loadAt = getLatestVideoLoadAt(video);
+        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
 
-                // 4x4 网格采样亮度，避免把 0.0s 纯黑渐入帧锁死为最终封面
-                let lumSum = 0;
-                const samples = 16;
-                const imgData = ctx.getImageData(0, 0, tw, th).data;
-                for (let gy = 0; gy < 4; gy++) {
-                    for (let gx = 0; gx < 4; gx++) {
-                        const px = Math.floor((gx + 0.5) * tw / 4);
-                        const py = Math.floor((gy + 0.5) * th / 4);
-                        const off = (py * tw + px) * 4;
-                        lumSum += 0.299 * imgData[off] + 0.587 * imgData[off + 1] + 0.114 * imgData[off + 2];
+        if (!st.hasNonBlack && st.attempts < 5) {
+            const vw = video.videoWidth || 0;
+            const vh = video.videoHeight || 0;
+            if (video.readyState >= 2 && vw >= 64 && vh >= 36) {
+                st.attempts++;
+                try {
+                    if (!thumbCanvas) {
+                        thumbCanvas = document.createElement("canvas");
                     }
+                    const tw = 96;
+                    const th = Math.max(36, Math.min(96, Math.round(tw * vh / vw)));
+                    thumbCanvas.width = tw;
+                    thumbCanvas.height = th;
+                    const ctx = thumbCanvas.getContext("2d", { willReadFrequently: true });
+                    ctx.drawImage(video, 0, 0, tw, th);
+
+                    // 4x4 网格采样亮度，避免把 0.0s 纯黑渐入帧锁死为最终封面
+                    let lumSum = 0;
+                    const samples = 16;
+                    const imgData = ctx.getImageData(0, 0, tw, th).data;
+                    for (let gy = 0; gy < 4; gy++) {
+                        for (let gx = 0; gx < 4; gx++) {
+                            const px = Math.floor((gx + 0.5) * tw / 4);
+                            const py = Math.floor((gy + 0.5) * th / 4);
+                            const off = (py * tw + px) * 4;
+                            lumSum += 0.299 * imgData[off] + 0.587 * imgData[off + 1] + 0.114 * imgData[off + 2];
+                        }
+                    }
+                    const avgLum = lumSum / samples;
+                    const nonBlack = avgLum >= 8 || video.currentTime >= 3;
+                    if (nonBlack || !st.hasReportedAny) {
+                        const dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.72);
+                        st.hasReportedAny = true;
+                        st.poster = dataUrl;
+                        if (nonBlack) { st.hasNonBlack = true; }
+                        if (!video.paused) { st.lastPlayAt = Date.now(); }
+                        safeRuntimeSend({
+                            Message: "videoThumbnailReport",
+                            thumb: dataUrl,
+                            nonBlack,
+                            currentSrc: src,
+                            duration: dur,
+                            playing: !video.paused,
+                            videoTitle: st.caption || "",
+                            videoLoadAt: loadAt
+                        });
+                        return;
+                    }
+                } catch (_) {
+                    // 跨域无 CORS 导致 Canvas 污染时回退读取 poster 属性或容器内封面图
                 }
-                const avgLum = lumSum / samples;
-                const nonBlack = avgLum >= 8 || video.currentTime >= 3;
-                if (!nonBlack && st.hasReportedAny) {
-                    return;
-                }
-                const dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.72);
-                st.hasReportedAny = true;
-                if (nonBlack) { st.hasNonBlack = true; }
-                safeRuntimeSend({
-                    Message: "videoThumbnailReport",
-                    thumb: dataUrl,
-                    nonBlack,
-                    currentSrc: src,
-                    duration: Number.isFinite(video.duration) ? video.duration : 0,
-                    playing: !video.paused
-                });
-                return;
-            } catch (_) {
-                // 跨域无 CORS 导致 Canvas 污染时回退读取 poster 属性
             }
         }
 
-        if (!st.hasReportedAny && video.poster && /^https?:\/\//i.test(video.poster)) {
+        if (!st.poster) {
+            st.poster = extractNearbyPosterUrl(video);
+        }
+
+        const now = Date.now();
+        const shouldReportMeta = (!st.hasReportedAny && Boolean(st.poster || dur > 0 || st.caption)) ||
+            (isPlaySignal && !video.paused && now - st.lastPlayAt > 400);
+
+        if (shouldReportMeta) {
             st.hasReportedAny = true;
-            st.hasNonBlack = true;
+            if (st.poster) { st.hasNonBlack = true; }
+            if (!video.paused) { st.lastPlayAt = now; }
             safeRuntimeSend({
                 Message: "videoThumbnailReport",
-                thumb: video.poster,
+                thumb: st.poster || "",
                 nonBlack: false,
                 currentSrc: src,
-                duration: Number.isFinite(video.duration) ? video.duration : 0,
-                playing: !video.paused
+                duration: dur,
+                playing: !video.paused,
+                videoTitle: st.caption || "",
+                videoLoadAt: loadAt
             });
         }
     }
@@ -421,7 +553,7 @@
             if (st && st.hasNonBlack) { return; }
             if (target.currentTime < 0.4) { return; }
         }
-        tryCaptureVideoCover(target);
+        tryCaptureVideoCover(target, ev.type);
     }
 
     document.addEventListener("loadeddata", onVideoCoverEvent, true);

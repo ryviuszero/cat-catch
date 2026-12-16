@@ -229,23 +229,62 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
     if (!filter) { return; }
 
     // 谜之原因 获取得资源 tabId可能为 -1 firefox中则正常
-    // Service Worker 等发起的请求没有标签 先按发起者的域名找到对应的标签
-    if (data.tabId == -1 && !data.tabResolved && data.initiator && data.initiator != "null" && !isSpecialPage(data.initiator)) {
+    // Service Worker 等发起的请求没有标签 先按发起者或 Referer 域名找到对应的标签，再兜底解析当前焦点网页标签
+    if (data.tabId == -1 && !data.tabResolved) {
         data.tabResolved = true;
-        let origin;
-        try { origin = new URL(data.initiator).origin; } catch (e) { origin = undefined; }
-        if (origin) {
-            chrome.tabs.query({ url: origin + "/*" }, function (tabs) {
+        const candidateOrigins = [];
+        if (data.initiator && data.initiator != "null" && !isSpecialPage(data.initiator)) {
+            try { candidateOrigins.push(new URL(data.initiator).origin); } catch (_) { /* ignore */ }
+        }
+        if (Array.isArray(data.allRequestHeaders)) {
+            const refHdr = data.allRequestHeaders.find(h => h?.name && h.name.toLowerCase() === "referer" && h.value);
+            if (refHdr && !isSpecialPage(refHdr.value)) {
+                try {
+                    const refOrigin = new URL(refHdr.value).origin;
+                    if (!candidateOrigins.includes(refOrigin)) {
+                        candidateOrigins.push(refOrigin);
+                    }
+                } catch (_) { /* ignore */ }
+            }
+        }
+
+        const fallbackToActiveTab = () => {
+            if (G.tabId > 0) {
+                data.tabId = G.tabId;
+                findMedia(data, isRegex, filter, timer);
+                return;
+            }
+            if (typeof resolveActiveWebTab === "function") {
+                resolveActiveWebTab(function (resolvedId) {
+                    if (resolvedId > 0) {
+                        G.tabId = resolvedId;
+                        data.tabId = resolvedId;
+                    }
+                    findMedia(data, isRegex, filter, timer);
+                });
+                return;
+            }
+            findMedia(data, isRegex, filter, timer);
+        };
+
+        if (candidateOrigins.length > 0) {
+            const patterns = candidateOrigins.map(o => o + "/*");
+            chrome.tabs.query({ url: patterns }, function (tabs) {
                 if (!chrome.runtime.lastError && tabs && tabs.length) {
                     data.tabId = findInitiatorTab(tabs, data).id;
+                    findMedia(data, isRegex, filter, timer);
+                    return;
                 }
-                findMedia(data, isRegex, filter, timer);
+                fallbackToActiveTab();
             });
             return;
         }
+        fallbackToActiveTab();
+        return;
     }
     // 找不到对应的标签 使用当前激活标签得tabID
     data.tabId = data.tabId == -1 ? G.tabId : data.tabId;
+    if (!data.tabId || data.tabId <= 0) { return; }
 
     cacheData[data.tabId] ??= [];
     cacheData[G.tabId] ??= [];
@@ -330,6 +369,13 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
         if (!isRegex && G.blackList.has(data.requestId)) {
             G.blackList.delete(data.requestId);
             return;
+        }
+        // DASH / MSE 音视频分离直链自动配对折叠：若独立音轨已并入主视频卡片则不再重复展示单行
+        if (typeof splitAvTryFoldNewItem === "function") {
+            const foldRes = splitAvTryFoldNewItem(info);
+            if (foldRes && foldRes.suppressed) {
+                return;
+            }
         }
         // 发送到popup 并检查自动下载
         chrome.runtime.sendMessage({ Message: "popupAddData", data: info }, function () {
@@ -546,11 +592,19 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
     }
     // Heart Beat
     if (Message.Message == "HeartBeat") {
-        chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-            if (tabs[0] && tabs[0].id) {
-                G.tabId = tabs[0].id;
-            }
-        });
+        if (typeof resolveActiveWebTab === "function") {
+            resolveActiveWebTab(function (tabId) {
+                if (tabId > 0) {
+                    G.tabId = tabId;
+                }
+            });
+        } else {
+            chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+                if (tabs[0] && tabs[0].id) {
+                    G.tabId = tabs[0].id;
+                }
+            });
+        }
         sendResponse("HeartBeat OK");
         return true;
     }
@@ -697,14 +751,13 @@ chrome.tabs.onActivated.addListener(function (activeInfo) {
     SetIcon({ tabId: G.tabId });
 });
 
-// 切换窗口，更新全局变量G.tabId
+// 切换窗口，更新全局变量G.tabId（忽略扩展弹窗/DevTools 抢焦点导致的空标签覆盖）
 chrome.windows.onFocusChanged.addListener(function (activeInfo) {
     if (activeInfo == -1) { return; }
     chrome.tabs.query({ active: true, windowId: activeInfo }, function (tabs) {
-        if (tabs[0] && tabs[0].id) {
-            G.tabId = tabs[0].id;
-        } else {
-            G.tabId = -1;
+        const picked = typeof pickPreferredActiveTab === "function" ? pickPreferredActiveTab(tabs) : tabs?.[0];
+        if (picked && picked.id > 0) {
+            G.tabId = picked.id;
         }
     });
 });

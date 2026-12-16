@@ -16,13 +16,94 @@ G.damnUrlSet = new Set();
 // 关闭后 不加载 js/ump.background.js 不注入解码脚本 设置页不显示对应的开关
 G.umpSupport = true;
 
-// 初始化当前tabId
-chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-    if (tabs[0] && tabs[0].id) {
-        G.tabId = tabs[0].id;
-    } else {
-        G.tabId = -1;
+// 初始化当前tabId（兼容 MV3 Service Worker 冷启动、独立窗口弹窗、侧边栏与 DevTools 焦点场景）
+G.tabId = -1;
+G.tabIdResolved = false;
+
+function isExtensionOrDevtoolsTabUrl(url) {
+    if (!url || typeof url !== "string") { return false; }
+    return url.startsWith("chrome-extension://") ||
+        url.startsWith("moz-extension://") ||
+        url.startsWith("devtools://") ||
+        url.startsWith("edge://extensions") ||
+        url.startsWith("chrome://extensions");
+}
+
+function pickPreferredActiveTab(tabs) {
+    if (!Array.isArray(tabs) || !tabs.length) { return null; }
+    const webTab = tabs.find(t => t && t.id > 0 && /^https?:\/\/|^file:\/\//i.test(t.url || ""));
+    if (webTab) { return webTab; }
+    const nonExtTab = tabs.find(t => t && t.id > 0 && !isExtensionOrDevtoolsTabUrl(t.url));
+    if (nonExtTab) { return nonExtTab; }
+    return null;
+}
+
+function pickMostRecentWebTab(tabs) {
+    if (!Array.isArray(tabs) || !tabs.length) { return null; }
+    const candidates = tabs.filter(t => t && t.id > 0 && /^https?:\/\/|^file:\/\//i.test(t.url || ""));
+    const pool = candidates.length
+        ? candidates
+        : tabs.filter(t => t && t.id > 0 && !isExtensionOrDevtoolsTabUrl(t.url));
+    if (!pool.length) { return null; }
+    pool.sort((a, b) => ((b.lastAccessed || 0) - (a.lastAccessed || 0)) || ((b.index || 0) - (a.index || 0)));
+    return pool[0];
+}
+
+function resolveActiveWebTab(callback) {
+    const done = (tabId) => {
+        if (typeof callback === "function") {
+            callback(tabId > 0 ? tabId : -1);
+        }
+    };
+    if (!chrome.tabs || typeof chrome.tabs.query !== "function") {
+        done(-1);
+        return;
     }
+    chrome.tabs.query({ active: true, currentWindow: true }, function (curTabs) {
+        void chrome.runtime.lastError;
+        const hitCurrent = pickPreferredActiveTab(curTabs);
+        if (hitCurrent) {
+            done(hitCurrent.id);
+            return;
+        }
+        chrome.tabs.query({ active: true, lastFocusedWindow: true }, function (focusedTabs) {
+            void chrome.runtime.lastError;
+            const hitFocused = pickPreferredActiveTab(focusedTabs);
+            if (hitFocused) {
+                done(hitFocused.id);
+                return;
+            }
+            chrome.tabs.query({ active: true }, function (allActiveTabs) {
+                void chrome.runtime.lastError;
+                const hitActiveAny = pickPreferredActiveTab(allActiveTabs);
+                if (hitActiveAny) {
+                    done(hitActiveAny.id);
+                    return;
+                }
+                // 当 popup.html 本身作为当前激活标签页打开（无 ?tabId=）时，回退选取当前窗口最近访问的网页标签
+                chrome.tabs.query({ currentWindow: true }, function (winTabs) {
+                    void chrome.runtime.lastError;
+                    const hitWin = pickMostRecentWebTab(winTabs);
+                    if (hitWin) {
+                        done(hitWin.id);
+                        return;
+                    }
+                    chrome.tabs.query({}, function (everyTab) {
+                        void chrome.runtime.lastError;
+                        const hitEvery = pickMostRecentWebTab(everyTab);
+                        done(hitEvery ? hitEvery.id : -1);
+                    });
+                });
+            });
+        });
+    });
+}
+
+resolveActiveWebTab(function (tabId) {
+    if (tabId > 0) {
+        G.tabId = tabId;
+    }
+    G.tabIdResolved = true;
 });
 
 // 手机浏览器

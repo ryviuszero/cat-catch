@@ -1100,5 +1100,11 @@
   },
   "liveBadge": {
     "message": "直播"
+  },
+  "activeVideoBadge": {
+    "message": "当前播放"
+  },
+  "splitAvMergedHint": {
+    "message": "音视频分离流 · 点击下载自动无损合并音轨"
   }
 }

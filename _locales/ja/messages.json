@@ -1100,5 +1100,11 @@
   },
   "liveBadge": {
     "message": "LIVE"
+  },
+  "activeVideoBadge": {
+    "message": "再生中"
+  },
+  "splitAvMergedHint": {
+    "message": "映像・音声分離ストリーム · ダウンロードで音声を自動結合"
   }
 }
