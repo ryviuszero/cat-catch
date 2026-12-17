@@ -13,6 +13,7 @@
     const audios = document.getElementsByTagName("audio");
     let injecting = false;
     let injected = false;
+    let retryCount = 0;
     let observer = null;
 
     function recordLoadStart(ev) {
@@ -36,11 +37,12 @@
     }
 
     function requestFullFloat() {
-        if (injected || injecting || window.catCatchVideoFloat) {
+        if (injected || window.catCatchVideoFloat) {
             injected = true;
             stopObserver();
             return;
         }
+        if (injecting) { return; }
         if (!chrome.runtime || !chrome.runtime.id) { return; }
         injecting = true;
         try {
@@ -49,7 +51,10 @@
                     injecting = false;
                     return;
                 }
-                if (!chrome.runtime || !chrome.runtime.id) { return; }
+                if (!chrome.runtime || !chrome.runtime.id) {
+                    injecting = false;
+                    return;
+                }
                 chrome.runtime.sendMessage({ Message: "videoFloatInject" }, function (ok) {
                     void chrome.runtime.lastError;
                     injecting = false;
@@ -58,8 +63,9 @@
                         stopObserver();
                         document.removeEventListener("loadedmetadata", onMediaSignal, true);
                         document.removeEventListener("play", onMediaSignal, true);
-                    } else if (ok === "error" && !injected) {
-                        setTimeout(requestFullFloat, 250);
+                    } else if (!injected && retryCount < 12) {
+                        retryCount++;
+                        setTimeout(requestFullFloat, 200);
                     }
                 });
             });

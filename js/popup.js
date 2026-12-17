@@ -1220,6 +1220,13 @@ function syncMediaCardMetadata(data) {
   if (!data || !data.html) { return; }
 
   const $thumb = data.html.find(".media-thumb");
+  if (!$thumb.data("errBound")) {
+    $thumb.data("errBound", true);
+    $thumb.on("error", function () {
+      data.thumbnail = "";
+      $(this).addClass("hide").removeAttr("src");
+    });
+  }
   if (data.thumbnail) {
     if ($thumb.attr("src") !== data.thumbnail) {
       $thumb.attr("src", data.thumbnail);

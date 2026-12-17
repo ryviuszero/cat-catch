@@ -53,6 +53,10 @@ test('分离音视频流自动折叠合并下载与当前页面定位', async (c
     const baseTs = fixture('segment.ts');
     const fragVideo = await buildFragmentedSingleTrackMp4(baseTs, 'video');
     const fragAudio = await buildFragmentedSingleTrackMp4(baseTs, 'audio');
+    // 为多视频信息流构造内容彼此不同的合成流，模拟不同视频各自的真实比特流指纹
+    const realVideoMp4 = fixture('video.mp4');
+    const betaFmp4 = await buildFragmentedSingleTrackMp4(realVideoMp4, 'video');
+    const gammaMp4 = Buffer.from(realVideoMp4);
     // 1x1 PNG 作为容器封面海报
     const pngPoster = Buffer.from(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
@@ -135,6 +139,123 @@ test('分离音视频流自动折叠合并下载与当前页面定位', async (c
             send(req, res, fragAudio, 'video/mp4');
             return true;
         }
+        // 场景 2: 多视频无限信息流（深层嵌套播放器 DOM + 后台预加载后序视频 + 视频与音频 l= 追踪号不同 + JS 重封装新缓冲区 + 302 跳转 + 无文案直播预览卡）
+        if (url.pathname === '/infinite-feed') {
+            const nestVideo = (id) => `<div><div><div><div><div><div><div><div><div><div><video id="${id}" muted playsinline width="360" height="640"></video></div></div></div></div></div></div></div></div></div></div>`;
+            return html(res, `<!doctype html>
+                <html>
+                <head><meta charset="utf-8"><title>Feed-Home</title></head>
+                <body>
+                    <div class="swiper-slide" id="slide1">
+                        ${nestVideo('vAlpha')}
+                        <div class="overlay"><div data-e2e="video-desc">Episode-Alpha-Hardware</div></div>
+                    </div>
+                    <div class="swiper-slide" id="slide2">
+                        ${nestVideo('vBeta')}
+                        <div class="overlay"><div data-e2e="video-desc">Episode-Beta-Story</div></div>
+                    </div>
+                    <div class="swiper-slide" id="slide3">
+                        ${nestVideo('vGamma')}
+                        <div class="overlay"><div data-e2e="video-desc">Episode-Gamma-Travel</div></div>
+                    </div>
+                    <div class="swiper-slide" id="slideLive">
+                        ${nestVideo('vLive')}
+                    </div>
+                    <script>
+                        window.__feedReady = false;
+                        (async () => {
+                            // 1. 先预加载第 1 条视频 (Alpha): 分离音视频 fMP4 且故意使用两个不同的 l= 请求追踪号
+                            const vAlpha = document.getElementById('vAlpha');
+                            const msAlpha = new MediaSource();
+                            vAlpha.src = URL.createObjectURL(msAlpha);
+                            await new Promise((resolve) => {
+                                msAlpha.addEventListener('sourceopen', async () => {
+                                    const [av, aa] = await Promise.all([
+                                        fetch('/feed-vod/alpha/media-video-avc1/?l=20261217TRACE_REQ_A111&mime_type=video_mp4').then(r => r.arrayBuffer()),
+                                        fetch('/feed-vod/alpha/media-audio-und-mp4a/?l=20261217TRACE_REQ_B222&mime_type=video_mp4').then(r => r.arrayBuffer())
+                                    ]);
+                                    const sbV = msAlpha.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+                                    const sbA = msAlpha.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+                                    await new Promise(r => { sbV.addEventListener('updateend', r, { once: true }); sbV.appendBuffer(av); });
+                                    await new Promise(r => { sbA.addEventListener('updateend', r, { once: true }); sbA.appendBuffer(aa); });
+                                    try { msAlpha.endOfStream(); } catch (_) {}
+                                    resolve();
+                                }, { once: true });
+                            });
+
+                            // 2. 紧接着后台预加载第 2 条视频 (Beta: 模拟播放器在 JS 内拷贝重封装生成全新的 ArrayBuffer 再喂给 SourceBuffer)、第 3 条视频 (302 跳转) 与直播流预览卡
+                            //    此时 cacheData 末尾最新条目已经是预加载的后序视频，绝不是正在起播的第 1 条视频！
+                            const vBeta = document.getElementById('vBeta');
+                            const msBeta = new MediaSource();
+                            vBeta.src = URL.createObjectURL(msBeta);
+                            await new Promise((resolve) => {
+                                msBeta.addEventListener('sourceopen', async () => {
+                                    const rawResp = await fetch('/feed-vod/beta-muxed/');
+                                    const reader = rawResp.body.getReader();
+                                    const chunks = [];
+                                    let total = 0;
+                                    while (true) {
+                                        const { done, value } = await reader.read();
+                                        if (done) break;
+                                        chunks.push(value);
+                                        total += value.byteLength;
+                                    }
+                                    // 分配全新的 Uint8Array 缓冲区 (与原始 reader chunk 的 ArrayBuffer 完全不同)
+                                    const freshCopy = new Uint8Array(total);
+                                    let off = 0;
+                                    for (const c of chunks) { freshCopy.set(c, off); off += c.byteLength; }
+                                    const sb = msBeta.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                                    await new Promise(r => { sb.addEventListener('updateend', r, { once: true }); sb.appendBuffer(freshCopy); });
+                                    try { msBeta.endOfStream(); } catch (_) {}
+                                    resolve();
+                                }, { once: true });
+                            });
+
+                            const vGamma = document.getElementById('vGamma');
+                            const srcEl = document.createElement('source');
+                            srcEl.src = '/feed-play/?item=gamma';
+                            vGamma.appendChild(srcEl);
+                            vGamma.load();
+
+                            // 无文案直播 FLV 流被请求并触发无文案 <video> 事件
+                            await fetch('/live/stream-99887766_ld.flv');
+                            const vLive = document.getElementById('vLive');
+                            vLive.dispatchEvent(new Event('loadeddata', { bubbles: true }));
+
+                            // 3. 在所有后序流都已进入 cacheData 末尾之后，第 1 条视频 Alpha 开始播放！
+                            await vAlpha.play().catch(() => {});
+                            vAlpha.dispatchEvent(new Event('play', { bubbles: true }));
+                            window.__feedReady = true;
+                        })();
+                    </script>
+                </body>
+                </html>`);
+        }
+        if (url.pathname === '/feed-vod/alpha/media-video-avc1/') {
+            send(req, res, fragVideo, 'video/mp4');
+            return true;
+        }
+        if (url.pathname === '/feed-vod/alpha/media-audio-und-mp4a/') {
+            send(req, res, fragAudio, 'video/mp4');
+            return true;
+        }
+        if (url.pathname === '/feed-vod/beta-muxed/') {
+            send(req, res, betaFmp4, 'video/mp4');
+            return true;
+        }
+        if (url.pathname === '/feed-play/') {
+            res.writeHead(302, { Location: '/cdn-edge/gamma-stream/' });
+            res.end();
+            return true;
+        }
+        if (url.pathname === '/cdn-edge/gamma-stream/') {
+            send(req, res, gammaMp4, 'video/mp4');
+            return true;
+        }
+        if (url.pathname === '/live/stream-99887766_ld.flv') {
+            send(req, res, Buffer.alloc(2048, 0x46), 'video/x-flv');
+            return true;
+        }
         return false;
     });
     c.defer(site.close);
@@ -215,4 +336,83 @@ test('分离音视频流自动折叠合并下载与当前页面定位', async (c
 
     await popup.close();
     await modalPage.close();
+
+    // 场景 2 验证：信息流预加载多条后序视频时，标题/封面/当前播放徽章严丝合缝绑定对应视频流，零错位、零串台
+    const feedPage = await browser.open(site.origin + '/infinite-feed');
+    const feedTabId = await browser.tabId('/infinite-feed');
+    await until(() => feedPage.eval(`window.__feedReady === true`), 10000);
+
+    await until(() => browser.sw.eval(`(() => {
+        const list = cacheData[${feedTabId}] || [];
+        const alpha = list.find(it => it.url.includes('/feed-vod/alpha/media-video-avc1/'));
+        const beta = list.find(it => it.url.includes('/feed-vod/beta-muxed/'));
+        const gamma = list.find(it => it.url.includes('/cdn-edge/gamma-stream/'));
+        return Boolean(alpha?.videoTitle && beta?.videoTitle && gamma?.videoTitle && alpha?.splitAv);
+    })()`), 10000);
+
+    const feedStateBeforeSwipe = await browser.sw.eval(`(() => {
+        const list = cacheData[${feedTabId}] || [];
+        return {
+            hasUnfoldedAlphaAudio: list.some(it => it.url.includes('/feed-vod/alpha/media-audio-und-mp4a/')),
+            alpha: list.find(it => it.url.includes('/feed-vod/alpha/media-video-avc1/')),
+            beta: list.find(it => it.url.includes('/feed-vod/beta-muxed/')),
+            gamma: list.find(it => it.url.includes('/cdn-edge/gamma-stream/')),
+            live: list.find(it => it.url.includes('stream-99887766_ld.flv'))
+        };
+    })()`);
+
+    c.check(
+        '信息流视频轨与音频轨即使 l= 请求号不同，仍通过共享 MSE MediaSource 精准折叠为单张卡片',
+        !feedStateBeforeSwipe.hasUnfoldedAlphaAudio && Boolean(feedStateBeforeSwipe.alpha?.splitAv?.audioUrl.includes('TRACE_REQ_B222')),
+        feedStateBeforeSwipe.alpha?.splitAv
+    );
+    c.check(
+        '深层嵌套 DOM + 后台预加载后序流 + JS 新缓冲区重封装 + 302 跳转场景下，三条视频各自精准对应自身文案标题，零错位',
+        feedStateBeforeSwipe.alpha?.videoTitle === 'Episode-Alpha-Hardware' &&
+        feedStateBeforeSwipe.beta?.videoTitle === 'Episode-Beta-Story' &&
+        feedStateBeforeSwipe.gamma?.videoTitle === 'Episode-Gamma-Travel',
+        {
+            alpha: feedStateBeforeSwipe.alpha?.videoTitle,
+            beta: feedStateBeforeSwipe.beta?.videoTitle,
+            gamma: feedStateBeforeSwipe.gamma?.videoTitle
+        }
+    );
+    c.check(
+        '无文案直播 FLV 流保持原始文件名，未盗用任何视频卡片标题且未被误标“当前播放”',
+        !feedStateBeforeSwipe.live?.videoTitle && feedStateBeforeSwipe.live?.name === 'stream-99887766_ld.flv' && !feedStateBeforeSwipe.live?._isActiveVideo,
+        feedStateBeforeSwipe.live
+    );
+    c.check(
+        '“当前播放”标记精准落在正在播放的第 1 条视频 Alpha 上，未漂移到后预加载的 Beta/Gamma',
+        Boolean(feedStateBeforeSwipe.alpha?._isActiveVideo && !feedStateBeforeSwipe.beta?._isActiveVideo && !feedStateBeforeSwipe.gamma?._isActiveVideo)
+    );
+
+    // 模拟用户下滑切换到第 2 条视频 Beta 播放
+    await feedPage.eval(`(() => {
+        document.getElementById('vAlpha').pause();
+        const vb = document.getElementById('vBeta');
+        vb.play().catch(() => {});
+        vb.dispatchEvent(new Event('play', { bubbles: true }));
+    })()`);
+
+    await until(() => browser.sw.eval(`(() => {
+        const list = cacheData[${feedTabId}] || [];
+        const beta = list.find(it => it.url.includes('/feed-vod/beta-muxed/'));
+        return Boolean(beta?._isActiveVideo);
+    })()`), 6000);
+
+    const feedStateAfterSwipe = await browser.sw.eval(`(() => {
+        const list = cacheData[${feedTabId}] || [];
+        return list.map(it => ({ url: it.url, videoTitle: it.videoTitle || '', active: Boolean(it._isActiveVideo) }));
+    })()`);
+
+    const alphaAfter = feedStateAfterSwipe.find(it => it.url.includes('/alpha/'));
+    const betaAfter = feedStateAfterSwipe.find(it => it.url.includes('/beta-muxed/'));
+    c.check(
+        '下滑切换视频后，“当前播放”精准迁移到 Beta 且 Alpha/Beta 标题零串台',
+        Boolean(!alphaAfter?.active && betaAfter?.active && alphaAfter?.videoTitle === 'Episode-Alpha-Hardware' && betaAfter?.videoTitle === 'Episode-Beta-Story'),
+        feedStateAfterSwipe
+    );
+
+    await feedPage.close();
 });

@@ -142,6 +142,7 @@ function videoFloatGetData(sender) {
             duration: Number(item.hlsInfo?.duration || item.duration) || 0,
             isActiveVideo: Boolean(item._isActiveVideo),
             isAuxProbeClip: Boolean(item.isAuxProbeClip),
+            mseBlobUrl: item._mseBlobUrl || undefined,
             splitAv: item.splitAv ? {
                 audioUrl: item.splitAv.audioUrl,
                 audioSize: item.splitAv.audioSize || 0
@@ -599,6 +600,20 @@ function videoFloatMQTT(data) {
  */
 chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
     if (chrome.runtime.lastError) { return; }
+    // 轻量探测器检测到当前 frame 出现 <video>/<audio> 时，立即把完整的 video-float.js 注入该 frame（无需等待 G 初始化完毕，彻底避免冷唤醒竞态）
+    if (Message && Message.Message == "videoFloatInject") {
+        if (!sender.tab || !chrome.scripting) {
+            sendResponse(false);
+            return true;
+        }
+        chrome.scripting.executeScript({
+            target: { tabId: sender.tab.id, frameIds: [sender.frameId ?? 0] },
+            files: ["js/video-float.js"]
+        }, function () {
+            sendResponse(!chrome.runtime.lastError);
+        });
+        return true;
+    }
     // 初始化完成之前 由 background.js 的监听统一回复
     if (!G.initLocalComplete || !G.initSyncComplete) { return; }
     // 视频浮窗 获取发送者所在frame的资源列表 icons 为 true 时同时返回图标
@@ -611,20 +626,6 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         videoFloatGetIcons().then(function (icons) {
             result.icons = icons;
             sendResponse(result);
-        });
-        return true;
-    }
-    // 轻量探测器检测到当前 frame 出现 <video>/<audio> 时，按需把完整的 video-float.js 注入该 frame
-    if (Message.Message == "videoFloatInject") {
-        if (!sender.tab || !chrome.scripting) {
-            sendResponse(false);
-            return true;
-        }
-        chrome.scripting.executeScript({
-            target: { tabId: sender.tab.id, frameIds: [sender.frameId ?? 0] },
-            files: ["js/video-float.js"]
-        }, function () {
-            sendResponse(!chrome.runtime.lastError);
         });
         return true;
     }

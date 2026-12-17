@@ -114,6 +114,35 @@ chrome.webRequest.onResponseStarted.addListener(
         } catch (e) { console.log(e, data); }
     }, WEB_REQUEST_FILTER, ["responseHeaders"]
 );
+// 记录 301/302/307/308 跳转链，使 <video>/<source> 跳转前地址能精准对应到最终嗅探到的 CDN 资源 URL
+G.redirectChain = new Map();
+function resolveFinalRedirectUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") { return ""; }
+    let cur = rawUrl.split("#")[0];
+    for (let hop = 0; hop < 6; hop++) {
+        const next = G.redirectChain.get(cur);
+        if (!next || next === cur) { break; }
+        cur = next;
+    }
+    return cur;
+}
+if (chrome.webRequest?.onBeforeRedirect) {
+    chrome.webRequest.onBeforeRedirect.addListener(
+        function (details) {
+            if (shouldSkipNonMediaRequestType(details) || !details.url || !details.redirectUrl) { return; }
+            const fromUrl = details.url.split("#")[0];
+            const toUrl = details.redirectUrl.split("#")[0];
+            if (fromUrl === toUrl) { return; }
+            if (G.redirectChain.size >= 600 && !G.redirectChain.has(fromUrl)) {
+                const oldest = G.redirectChain.keys().next().value;
+                if (oldest !== undefined) { G.redirectChain.delete(oldest); }
+            }
+            G.redirectChain.set(fromUrl, toUrl);
+        },
+        WEB_REQUEST_FILTER
+    );
+}
+
 // 删除失败的requestHeadersData
 chrome.webRequest.onErrorOccurred.addListener(
     function (data) {
@@ -377,6 +406,10 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
                 return;
             }
         }
+        // 回填可能早于 tabs.get 异步回调几毫秒到达的 <video> 专属标题、封面与时长
+        if (typeof hlsApplyPendingVideoMeta === "function") {
+            hlsApplyPendingVideoMeta(info);
+        }
         // 发送到popup 并检查自动下载
         chrome.runtime.sendMessage({ Message: "popupAddData", data: info }, function () {
             if (G.featAutoDownTabId.size > 0 && G.featAutoDownTabId.has(info.tabId) && chrome.downloads?.State) {
@@ -444,6 +477,7 @@ function save(tabId) {
  */
 chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
     if (chrome.runtime.lastError) { return; }
+    if (Message?.Message == "videoFloatInject") { return; }
     if (!G.initLocalComplete || !G.initSyncComplete) {
         sendResponse("error");
         return true;
@@ -636,9 +670,15 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         sendResponse("OK");
         return true;
     }
-    // 页面 <video> 零请求捕获的封面缩略图上报
+    // 页面 <video> 零请求捕获的封面缩略图与单视频标题上报
     if (Message.Message == "videoThumbnailReport") {
         typeof hlsAttachVideoThumbnail === "function" && hlsAttachVideoThumbnail(Message, sender);
+        sendResponse("ok");
+        return true;
+    }
+    // 页面主世界 MSE MediaSource (blob:) <-> 真实网络流 URL 精确绑定上报
+    if (Message.Message == "mseBindReport") {
+        typeof hlsRegisterMseBind === "function" && hlsRegisterMseBind(Message, sender);
         sendResponse("ok");
         return true;
     }

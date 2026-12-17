@@ -17,7 +17,11 @@ function getTabTopology(tabId) {
         topo = {
             childExactToMaster: new Map(),
             childPathToMaster: new Map(),
-            livePathToItem: new Map()
+            livePathToItem: new Map(),
+            blobToMediaUrls: new Map(),   // blob:... -> Set<normalizedMediaUrl>
+            mediaUrlToBlob: new Map(),    // normalizedMediaUrl -> blob:...
+            pendingBlobMeta: new Map(),   // blob:... -> { thumb, nonBlack, duration, videoTitle, playing }
+            pendingDirectMeta: new Map()  // normalizedHttpUrl -> { thumb, nonBlack, duration, videoTitle, playing }
         };
         hlsTabTopology.set(tabId, topo);
     }
@@ -249,17 +253,35 @@ function isCodecCapabilityProbeClip(item) {
     return false;
 }
 
+function isStrictContentPairKey(key) {
+    return Boolean(key && (key.startsWith("vid:") || key.startsWith("m4s:")));
+}
+
 function canPairSplitAvItems(a, b) {
     if (!a?.splitTrack || !b?.splitTrack) { return false; }
     if (a.splitTrack.role === b.splitTrack.role) { return false; }
     if ((a.frameId ?? 0) !== (b.frameId ?? 0)) { return false; }
-    if (a.splitTrack.pairKey && b.splitTrack.pairKey) {
-        return a.splitTrack.pairKey === b.splitTrack.pairKey;
+    // 若两条轨道已通过 MSE appendBuffer 确认了各自所属的 MediaSource blob:，以真实 MediaSource 归属为最高准则
+    if (a._mseBlobUrl && b._mseBlobUrl) {
+        return a._mseBlobUrl === b._mseBlobUrl;
     }
-    if (!a.splitTrack.pairKey && !b.splitTrack.pairKey) {
-        return Math.abs((Number(a.getTime) || 0) - (Number(b.getTime) || 0)) <= 1500;
+    if ((a._mseBlobUrl && !b._mseBlobUrl) || (!a._mseBlobUrl && b._mseBlobUrl)) {
+        if (a.splitTrack.pairKey && a.splitTrack.pairKey === b.splitTrack.pairKey) {
+            return true;
+        }
     }
-    return false;
+    if (a.splitTrack.pairKey && b.splitTrack.pairKey && a.splitTrack.pairKey === b.splitTrack.pairKey) {
+        return true;
+    }
+    // vid: / m4s: 属于视频内容级 ID，若二者不相等说明必定是两条不同视频
+    if (isStrictContentPairKey(a.splitTrack.pairKey) || isStrictContentPairKey(b.splitTrack.pairKey)) {
+        return false;
+    }
+    // l: / q: 为单次 CDN HTTP 请求追踪号，信息流站点分别请求视频轨与音频轨时 l= 可能不同，回退检查同帧 <=1200ms 并发窗口
+    if (a._mseBlobUrl && b._mseBlobUrl && a._mseBlobUrl !== b._mseBlobUrl) {
+        return false;
+    }
+    return Math.abs((Number(a.getTime) || 0) - (Number(b.getTime) || 0)) <= 1200;
 }
 
 function attachSplitAudioToVideoItem(videoItem, audioItem) {
@@ -299,6 +321,16 @@ function splitAvTryFoldNewItem(info) {
     if (isCodecCapabilityProbeClip(info)) {
         info.isAuxProbeClip = true;
     }
+    const tabId = info.tabId;
+    if (tabId > 0) {
+        const topo = getTabTopology(tabId);
+        const normUrl = normalizeUrlNoHash(info.url);
+        const boundBlob = topo.mediaUrlToBlob.get(normUrl);
+        if (boundBlob) {
+            info._mseBlobUrl = boundBlob;
+        }
+    }
+
     const split = detectSplitAvTrack(info.url);
     if (!split) {
         return { suppressed: false };
@@ -308,7 +340,6 @@ function splitAvTryFoldNewItem(info) {
         info.ext = "m4a";
     }
 
-    const tabId = info.tabId;
     const list = tabId > 0 && Array.isArray(cacheData[tabId]) ? cacheData[tabId] : null;
     if (!list || !list.length) {
         return { suppressed: false };
@@ -634,6 +665,100 @@ async function hlsTopologyInspectItem(info) {
     videoFloatNotify(tabId);
 }
 
+function isLiveFlvStreamItem(item) {
+    if (!item) { return false; }
+    if (item.ext === "flv" && /\/stream[-_]\d+/i.test(item.url || "")) {
+        return true;
+    }
+    return false;
+}
+
+function matchItemAgainstResolvedUrls(item, urlSet, pathSet) {
+    const norm = normalizeUrlNoHash(item.url);
+    if (urlSet.has(norm)) { return true; }
+    if (typeof resolveFinalRedirectUrl === "function") {
+        const redirected = resolveFinalRedirectUrl(norm);
+        if (redirected && urlSet.has(redirected)) { return true; }
+    }
+    if (item.splitAv?.audioUrl && urlSet.has(normalizeUrlNoHash(item.splitAv.audioUrl))) {
+        return true;
+    }
+    if (pathSet && pathSet.size > 0) {
+        const p = normalizeOriginAndPath(item.url);
+        if (pathSet.has(p)) { return true; }
+    }
+    return false;
+}
+
+/**
+ * 登记页面主世界捕获的 MSE MediaSource (blob:) <-> 网络流 URL 精确映射：
+ * 1. 给对应缓存条目打上 _mseBlobUrl 标记（同步赋能弹窗与页面视频浮窗）
+ * 2. 若同一个 MediaSource 同时喂入了分离的视频流与音频流（即使二者 URL 的 l= 请求号不同），自动折叠为单张带音轨合并的卡片
+ * 3. 若 <video> 在 appendBuffer 之前已上报了封面 / 单视频文案 / 时长，立即回放绑定到该精确卡片
+ */
+function hlsRegisterMseBind(Message, sender) {
+    const tabId = sender.tab?.id;
+    if (!tabId || tabId <= 0) { return; }
+    const blobUrl = typeof Message.blobUrl === "string" && Message.blobUrl.startsWith("blob:") ? Message.blobUrl : "";
+    const rawMediaUrl = typeof Message.mediaUrl === "string" ? Message.mediaUrl : "";
+    if (!blobUrl || !/^https?:\/\//i.test(rawMediaUrl)) { return; }
+
+    const topo = getTabTopology(tabId);
+    const normMedia = normalizeUrlNoHash(rawMediaUrl);
+    const resolvedMedia = typeof resolveFinalRedirectUrl === "function" ? (resolveFinalRedirectUrl(normMedia) || normMedia) : normMedia;
+
+    let urlSet = topo.blobToMediaUrls.get(blobUrl);
+    if (!urlSet) {
+        urlSet = new Set();
+        topo.blobToMediaUrls.set(blobUrl, urlSet);
+    }
+    urlSet.add(normMedia);
+    urlSet.add(resolvedMedia);
+    topo.mediaUrlToBlob.set(normMedia, blobUrl);
+    topo.mediaUrlToBlob.set(resolvedMedia, blobUrl);
+
+    const list = Array.isArray(cacheData[tabId]) ? cacheData[tabId] : null;
+    if (!list || !list.length) { return; }
+
+    const pathSet = new Set([normalizeOriginAndPath(normMedia), normalizeOriginAndPath(resolvedMedia)]);
+    let touched = false;
+    for (const it of list) {
+        if (matchItemAgainstResolvedUrls(it, urlSet, pathSet) && it._mseBlobUrl !== blobUrl) {
+            it._mseBlobUrl = blobUrl;
+            touched = true;
+        }
+    }
+
+    // 检查绑定到同一个 MediaSource blobUrl 的条目中是否同时存在未折叠的视频轨与独立音轨
+    const sameBlobItems = list.filter(it => it._mseBlobUrl === blobUrl);
+    if (sameBlobItems.length >= 2) {
+        const audioIt = sameBlobItems.find(it => !it.splitAv && (it.splitTrack?.role === "audio" || it.ext === "m4a" || (it.type || "").startsWith("audio")));
+        const videoIt = sameBlobItems.find(it => it !== audioIt && !it.splitAv && (it.splitTrack?.role === "video" || (!it.splitTrack && !isPicture(it) && !isJSON(it) && it.ext !== "m4a" && !(it.type || "").startsWith("audio"))));
+        if (videoIt && audioIt) {
+            attachSplitAudioToVideoItem(videoIt, audioIt);
+            if (removeFoldedItemFromTab(tabId, audioIt)) {
+                SetIcon({ number: cacheData[tabId].length, tabId });
+            }
+            notifyPopupItemUpdated(videoIt);
+            touched = true;
+        }
+    }
+
+    const pending = topo.pendingBlobMeta.get(blobUrl);
+    if (pending) {
+        hlsAttachVideoThumbnail({
+            ...pending,
+            currentSrc: blobUrl
+        }, sender);
+        return;
+    }
+
+    if (touched) {
+        save(tabId);
+        videoFloatNotify(tabId);
+    }
+}
+
 /**
  * 将页面 <video> 零流量捕获的封面缩略图、单视频描述标题与当前播放状态精准绑定到该 frame 对应的主视频卡片
  */
@@ -645,65 +770,125 @@ function hlsAttachVideoThumbnail(Message, sender) {
         : "";
     const videoDuration = Number.isFinite(Message.duration) && Message.duration > 0 ? Message.duration : 0;
     const videoTitle = typeof Message.videoTitle === "string" ? Message.videoTitle.trim() : "";
-    const videoLoadAt = Number(Message.videoLoadAt) || 0;
     const isPlaying = Boolean(Message.playing);
 
     if (!thumb && !videoDuration && !videoTitle && !isPlaying) { return; }
 
+    const topo = getTabTopology(tabId);
     const frameId = sender.frameId ?? 0;
-    const currentSrc = Message.currentSrc ? normalizeUrlNoHash(Message.currentSrc) : "";
+    const rawCurrentSrc = typeof Message.currentSrc === "string" ? Message.currentSrc : "";
+    const isBlobSrc = rawCurrentSrc.startsWith("blob:");
+    const currentSrc = rawCurrentSrc && !isBlobSrc ? normalizeUrlNoHash(rawCurrentSrc) : rawCurrentSrc;
+
+    if (isBlobSrc) {
+        const prev = topo.pendingBlobMeta.get(rawCurrentSrc) || {};
+        if (topo.pendingBlobMeta.size >= 120 && !topo.pendingBlobMeta.has(rawCurrentSrc)) {
+            const oldestKey = topo.pendingBlobMeta.keys().next().value;
+            if (oldestKey !== undefined) { topo.pendingBlobMeta.delete(oldestKey); }
+        }
+        topo.pendingBlobMeta.set(rawCurrentSrc, {
+            thumb: (thumb && (Boolean(Message.nonBlack) || !prev.thumb)) ? thumb : (prev.thumb || thumb),
+            nonBlack: Boolean(Message.nonBlack || prev.nonBlack),
+            duration: videoDuration || prev.duration || 0,
+            videoTitle: videoTitle || prev.videoTitle || "",
+            playing: isPlaying
+        });
+    } else {
+        const rawSources = [currentSrc, ...(Array.isArray(Message.sourceUrls) ? Message.sourceUrls : [])];
+        for (const s of rawSources) {
+            if (!s || s.startsWith("blob:")) { continue; }
+            const norm = normalizeUrlNoHash(s);
+            const redir = typeof resolveFinalRedirectUrl === "function" ? resolveFinalRedirectUrl(norm) : "";
+            for (const keyUrl of [norm, redir]) {
+                if (!keyUrl) { continue; }
+                const prev = topo.pendingDirectMeta.get(keyUrl) || {};
+                if (topo.pendingDirectMeta.size >= 160 && !topo.pendingDirectMeta.has(keyUrl)) {
+                    const oldestKey = topo.pendingDirectMeta.keys().next().value;
+                    if (oldestKey !== undefined) { topo.pendingDirectMeta.delete(oldestKey); }
+                }
+                topo.pendingDirectMeta.set(keyUrl, {
+                    thumb: (thumb && (Boolean(Message.nonBlack) || !prev.thumb)) ? thumb : (prev.thumb || thumb),
+                    nonBlack: Boolean(Message.nonBlack || prev.nonBlack),
+                    duration: videoDuration || prev.duration || 0,
+                    videoTitle: videoTitle || prev.videoTitle || "",
+                    playing: isPlaying
+                });
+            }
+        }
+    }
 
     const frameItems = cacheData[tabId].filter(it => (it.frameId ?? 0) === frameId || (frameId === 0 && !(it.frameId > 0)));
     if (!frameItems.length) { return; }
 
-    // 1. 优先精确匹配 <video src="...">
-    const directMatches = currentSrc && !currentSrc.startsWith("blob:")
-        ? frameItems.filter(it => normalizeUrlNoHash(it.url) === currentSrc)
-        : [];
+    let targets = [];
+    let exactBoundMatch = false;
 
-    let targets = directMatches;
+    // 1. 非 blob: 直链播放器：匹配 currentSrc + <source src>（含 302 跳转后的最终 CDN URL）
+    if (!isBlobSrc) {
+        const candidateUrls = new Set();
+        const candidatePaths = new Set();
+        const rawSources = [currentSrc, ...(Array.isArray(Message.sourceUrls) ? Message.sourceUrls : [])];
+        for (const s of rawSources) {
+            if (!s || s.startsWith("blob:")) { continue; }
+            const norm = normalizeUrlNoHash(s);
+            candidateUrls.add(norm);
+            candidatePaths.add(normalizeOriginAndPath(norm));
+            if (typeof resolveFinalRedirectUrl === "function") {
+                const redir = resolveFinalRedirectUrl(norm);
+                if (redir) {
+                    candidateUrls.add(redir);
+                    candidatePaths.add(normalizeOriginAndPath(redir));
+                }
+            }
+        }
+        if (candidateUrls.size > 0) {
+            targets = frameItems.filter(it => matchItemAgainstResolvedUrls(it, candidateUrls, null));
+            if (!targets.length) {
+                targets = frameItems.filter(it => matchItemAgainstResolvedUrls(it, candidateUrls, candidatePaths));
+            }
+            if (targets.length > 0) {
+                exactBoundMatch = true;
+            }
+        }
+    }
+
+    // 2. MSE blob: 播放器：优先通过主世界 SourceBuffer 精确绑定表查找真实对应的流（彻底消除预加载导致的错位）
+    if (!targets.length && isBlobSrc) {
+        const boundUrls = topo.blobToMediaUrls.get(rawCurrentSrc);
+        if (boundUrls && boundUrls.size > 0) {
+            const boundPaths = new Set();
+            for (const u of boundUrls) { boundPaths.add(normalizeOriginAndPath(u)); }
+            targets = frameItems.filter(it => {
+                if (it.splitTrack?.role === "audio") { return false; }
+                return it._mseBlobUrl === rawCurrentSrc || matchItemAgainstResolvedUrls(it, boundUrls, boundPaths);
+            });
+            if (targets.length > 0) {
+                exactBoundMatch = true;
+            }
+        }
+    }
+
+    // 3. 兜底匹配（例如 Worker 内拉取切片的传统单视频 HLS 站点）：
+    // 严禁在同页存在多条视频流时盲目回退到 candidates[last]（信息流站点末尾条目往往是后台预加载的下一条视频！）
     if (!targets.length) {
-        // 2. MSE blob: 播放器：先筛出同 frame 的主视频候选（排除图片、JSON、<20s 短广告、编解码测试片与未折叠纯音轨）
         const candidates = frameItems.filter(it => {
             if (isPicture(it) || isJSON(it)) { return false; }
-            if (it.hlsInfo?.isShortClip || it.isAuxProbeClip) { return false; }
+            if (it.hlsInfo?.isShortClip || it.isAuxProbeClip || isLiveFlvStreamItem(it)) { return false; }
             if (it.splitTrack?.role === "audio") { return false; }
             return isM3U8(it) || isMPD(it) || Boolean(it.ump) || Boolean(it.splitAv) || isMediaExt(it.ext) || (it.type || "").startsWith("video");
         });
 
-        if (candidates.length <= 1) {
+        if (candidates.length === 1 && !candidates[0]._mseBlobUrl) {
             targets = candidates;
-        } else {
-            // 多视频流并存（如信息流/弹窗轮播预加载了下一条视频）时，精准定位当前这个 <video> 所属的流：
-            // (a) 若已有已知时长与当前 <video> 吻合（误差 <=2.5s），优先匹配
-            const durMatched = videoDuration > 0
-                ? candidates.filter(it => {
-                    const itDur = Number(it.hlsInfo?.duration || it.duration) || 0;
-                    return itDur > 0 && Math.abs(itDur - videoDuration) <= 2.5;
-                })
-                : [];
-
-            if (durMatched.length === 1) {
-                targets = durMatched;
-            } else if (videoLoadAt > 0) {
-                // (b) 按该 <video> 最近一次 loadstart 时间戳就近匹配 [-3500ms, +20000ms] 窗口内的流
-                let bestDist = Infinity;
-                let bestItem = null;
-                for (const it of (durMatched.length ? durMatched : candidates)) {
-                    const dt = (Number(it.getTime) || 0) - videoLoadAt;
-                    if (dt >= -3500 && dt <= 20000 && Math.abs(dt) < bestDist) {
-                        bestDist = Math.abs(dt);
-                        bestItem = it;
-                    }
-                }
-                if (bestItem) {
-                    const anchorTime = Number(bestItem.getTime) || 0;
-                    targets = candidates.filter(it => Math.abs((Number(it.getTime) || 0) - anchorTime) <= 600);
-                }
-            }
-
-            if (!targets.length) {
-                targets = durMatched.length ? [durMatched[durMatched.length - 1]] : [candidates[candidates.length - 1]];
+        } else if (candidates.length > 1 && videoDuration > 0) {
+            // 仅当某条 HLS 清单已由 #EXTINF 算出精确总时长且与当前 <video> 唯一吻合时才允许关联
+            const unboundDurMatches = candidates.filter(it => {
+                if (it._mseBlobUrl && isBlobSrc && it._mseBlobUrl !== rawCurrentSrc) { return false; }
+                const hlsDur = Number(it.hlsInfo?.duration) || 0;
+                return hlsDur > 0 && Math.abs(hlsDur - videoDuration) <= 1.8;
+            });
+            if (unboundDurMatches.length === 1) {
+                targets = unboundDurMatches;
             }
         }
     }
@@ -713,7 +898,6 @@ function hlsAttachVideoThumbnail(Message, sender) {
     const targetSet = new Set(targets);
     let updatedAny = false;
 
-    // 若当前上报来自正在播放的 <video>，取消同页旧视频的“当前播放”标记，确保用户在多视频信息流中一眼认出当前视频
     if (isPlaying) {
         for (const item of cacheData[tabId]) {
             if (!targetSet.has(item) && item._isActiveVideo) {
@@ -726,6 +910,9 @@ function hlsAttachVideoThumbnail(Message, sender) {
 
     for (const item of targets) {
         let itemChanged = false;
+        if (isBlobSrc && exactBoundMatch && !item._mseBlobUrl) {
+            item._mseBlobUrl = rawCurrentSrc;
+        }
         if (thumb) {
             const shouldUpgrade = !item.thumbnail || Boolean(Message.nonBlack) || item.thumbnail.startsWith("http");
             if (shouldUpgrade && item.thumbnail !== thumb) {
@@ -733,16 +920,21 @@ function hlsAttachVideoThumbnail(Message, sender) {
                 itemChanged = true;
             }
         }
-        if (videoDuration > 0 && !item.duration && (!item.hlsInfo || !item.hlsInfo.duration)) {
-            item.duration = videoDuration;
-            itemChanged = true;
-        }
-        if (videoTitle && item.videoTitle !== videoTitle) {
-            item.videoTitle = videoTitle;
-            if (!item.name) {
-                item.title = videoTitle;
+        if (videoDuration > 0 && !isLiveFlvStreamItem(item) && (!item.hlsInfo || !item.hlsInfo.duration)) {
+            if (!item.duration || (exactBoundMatch && Math.abs(item.duration - videoDuration) > 1)) {
+                item.duration = videoDuration;
+                itemChanged = true;
             }
-            itemChanged = true;
+        }
+        if (videoTitle) {
+            // 精确绑定可修正任何早期标题；非精确兜底仅在条目尚无专属标题时写入
+            if ((exactBoundMatch || !item.videoTitle) && item.videoTitle !== videoTitle) {
+                item.videoTitle = videoTitle;
+                if (!item.name) {
+                    item.title = videoTitle;
+                }
+                itemChanged = true;
+            }
         }
         if (isPlaying && !item._isActiveVideo) {
             item._isActiveVideo = true;
@@ -756,5 +948,49 @@ function hlsAttachVideoThumbnail(Message, sender) {
     if (updatedAny) {
         save(tabId);
         videoFloatNotify(tabId);
+    }
+}
+
+/**
+ * 新嗅探条目在 chrome.tabs.get 异步回调后入列时，补齐可能早几毫秒到达的 <video> 封面与单视频文案
+ */
+function hlsApplyPendingVideoMeta(info) {
+    if (!info || !info.tabId || info.tabId <= 0 || !info.url) { return; }
+    if (info.splitTrack?.role === "audio" || isPicture(info) || isJSON(info)) { return; }
+    const topo = getTabTopology(info.tabId);
+    const norm = normalizeUrlNoHash(info.url);
+    const boundBlob = info._mseBlobUrl || topo.mediaUrlToBlob.get(norm) || "";
+    if (boundBlob && !info._mseBlobUrl) {
+        info._mseBlobUrl = boundBlob;
+    }
+
+    let pending = boundBlob ? topo.pendingBlobMeta.get(boundBlob) : null;
+    if (!pending) {
+        pending = topo.pendingDirectMeta.get(norm);
+    }
+    if (!pending && typeof G !== "undefined" && G.redirectChain) {
+        for (const [fromUrl, toUrl] of G.redirectChain.entries()) {
+            if (toUrl === norm || (typeof resolveFinalRedirectUrl === "function" && resolveFinalRedirectUrl(fromUrl) === norm)) {
+                pending = topo.pendingDirectMeta.get(fromUrl);
+                if (pending) { break; }
+            }
+        }
+    }
+    if (!pending) { return; }
+
+    if (pending.thumb && !info.thumbnail) {
+        info.thumbnail = pending.thumb;
+    }
+    if (pending.duration > 0 && !info.duration && !isLiveFlvStreamItem(info)) {
+        info.duration = pending.duration;
+    }
+    if (pending.videoTitle && !info.videoTitle) {
+        info.videoTitle = pending.videoTitle;
+        if (!info.name) {
+            info.title = pending.videoTitle;
+        }
+    }
+    if (pending.playing) {
+        info._isActiveVideo = true;
     }
 }

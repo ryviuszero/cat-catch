@@ -479,14 +479,15 @@
         }
         if (!medias.length || !list.length) { return medias; }
 
-        // 1. 地址相同
+        // 1. 地址相同 或 MSE MediaSource blob: 精确绑定（MSE blob 绑定仅认领自身流，不将 MSE 播放器排除出未认领清单/附属流候选）
         const pool = [];
         for (const item of list) {
             let claimed = false;
             for (const media of medias) {
-                if (media.srcs.has(item.href)) {
+                const isDirectSrc = media.srcs.has(item.href);
+                if (isDirectSrc || (item.mseBlobUrl && media.srcs.has(item.mseBlobUrl))) {
                     media.own.add(item);
-                    media.direct = true;
+                    if (isDirectSrc) { media.direct = true; }
                     claimed = true;
                 }
             }
@@ -962,6 +963,10 @@
         row.thumb = h("img", "media-thumb");
         row.thumb.style.display = "none";
         row.thumb.draggable = false;
+        row.thumb.addEventListener("error", function () {
+            row.item.thumbnail = "";
+            row.thumb.style.display = "none";
+        });
         heading.appendChild(row.thumb);
 
         item.isRegex && heading.appendChild(img("regex", "regex", i18n("regexTitle")));

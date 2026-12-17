@@ -77,6 +77,19 @@
         "http://*/*"
       ],
       "js": [
+        "js/mse-tracker.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true
+    },
+    {
+      "matches": [
+        "https://*/*",
+        "http://*/*"
+      ],
+      "js": [
         "js/content-script.js",
         "js/video-float-loader.js"
       ],

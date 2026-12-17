@@ -235,10 +235,29 @@
     };
     window.addEventListener("message", (event) => {
         if (!chrome.runtime || !chrome.runtime.id) { return; }
-        const action = ["catCatchAddMedia", "catCatchAddKey", "catCatchFFmpeg", "catCatchFFmpegResult", "catCatchCloseScript", "catCatchUmp"];
+        const action = ["catCatchAddMedia", "catCatchAddKey", "catCatchFFmpeg", "catCatchFFmpegResult", "catCatchCloseScript", "catCatchUmp", "catCatchMseBind"];
         if (!event.data || !event.data.action || event.origin !== window.location.origin || !action.includes(event.data.action)) { return; }
         event.stopPropagation();
         event.stopImmediatePropagation();
+
+        if (event.data.action == "catCatchMseBind") {
+            const blobUrl = event.data.blobUrl;
+            const mediaUrl = event.data.mediaUrl;
+            if (typeof blobUrl === "string" && blobUrl.startsWith("blob:") && typeof mediaUrl === "string" && /^https?:\/\//i.test(mediaUrl)) {
+                safeRuntimeSend({
+                    Message: "mseBindReport",
+                    blobUrl,
+                    mediaUrl
+                });
+                const vids = document.getElementsByTagName("video");
+                for (const v of vids) {
+                    if ((v.currentSrc || v.src) === blobUrl) {
+                        tryCaptureVideoCover(v, "msebind");
+                    }
+                }
+            }
+            return;
+        }
 
         if (event.data.action == "catCatchAddMedia") {
             if (!event.data.url) { return; }
@@ -339,7 +358,7 @@
         } catch (_) { /* context invalidated */ }
     }
 
-    function getSingleVideoSlideRoot(video, maxDepth = 6) {
+    function getSingleVideoSlideRoot(video, maxDepth = 20) {
         let node = video.parentElement;
         let best = video.parentElement || video;
         let depth = 0;
@@ -368,7 +387,7 @@
         if (video.poster && /^https?:\/\//i.test(video.poster)) {
             return video.poster;
         }
-        const root = getSingleVideoSlideRoot(video, 6);
+        const root = getSingleVideoSlideRoot(video, 20);
         if (!root || !root.querySelectorAll) { return ""; }
 
         const imgs = root.querySelectorAll("img");
@@ -376,10 +395,10 @@
             const src = img.currentSrc || img.src || "";
             if (!/^https?:\/\//i.test(src)) { continue; }
             const cls = `${img.className || ""} ${img.alt || ""} ${img.getAttribute("data-e2e") || ""}`.toLowerCase();
-            if (/avatar|icon|logo|emoji|qrcode/.test(cls)) { continue; }
+            if (/avatar|icon|logo|emoji|qrcode|placeholder|loading/.test(cls)) { continue; }
             const w = img.naturalWidth || img.width || img.clientWidth || 0;
             const h = img.naturalHeight || img.height || img.clientHeight || 0;
-            if (w >= 120 || h >= 120 || /poster|cover|thumb/.test(cls)) {
+            if ((w >= 120 && h >= 68) || (/poster|cover|thumb/.test(cls) && w >= 64)) {
                 return src;
             }
         }
@@ -387,7 +406,7 @@
         const bgCandidates = [root, ...Array.from(root.querySelectorAll('[style*="background"], [class*="poster"], [class*="cover"]')).slice(0, 12)];
         for (const el of bgCandidates) {
             const cls = String(el.className || "").toLowerCase();
-            if (/avatar|icon|logo/.test(cls)) { continue; }
+            if (/avatar|icon|logo|placeholder/.test(cls)) { continue; }
             const bgUrl = extractBgImageUrl(el);
             if (bgUrl) { return bgUrl; }
         }
@@ -410,7 +429,7 @@
     }
 
     function extractNearbyVideoCaption(video) {
-        const slideRoot = getSingleVideoSlideRoot(video, 7);
+        const slideRoot = getSingleVideoSlideRoot(video, 20);
         const captionSelectors = [
             '[data-e2e="video-desc"]',
             '[data-e2e="detail-video-info"]',
@@ -419,13 +438,14 @@
             '[class*="videoDesc"]',
             'h1'
         ];
-        const roots = [slideRoot, document];
+        // 多视频信息流 / 轮播页（页面同时存在 >1 个 <video>）严禁跨出当前单视频卡片容器到全局 document 搜索，防止无文案的直播预览或预加载流盗用当前视频标题
+        const totalVideosOnPage = document.getElementsByTagName("video").length;
+        const roots = totalVideosOnPage <= 1 ? [slideRoot, document] : [slideRoot];
         for (const scope of roots) {
             if (!scope || !scope.querySelectorAll) { continue; }
             for (const sel of captionSelectors) {
                 const nodes = scope.querySelectorAll(sel);
                 for (const el of nodes) {
-                    // 若在全局 document 查找，必须确保该描述元素可见且与当前播放视频同处可视区
                     if (scope === document) {
                         const rect = el.getBoundingClientRect();
                         if (rect.width < 40 || rect.height < 10 || rect.bottom < 0 || rect.top > window.innerHeight) {
@@ -440,6 +460,20 @@
             }
         }
         return cleanExtractedCaption(video.getAttribute("aria-label") || video.title || "");
+    }
+
+    function collectVideoSourceUrls(video) {
+        const urls = [];
+        if (video.src && !video.src.startsWith("blob:")) {
+            urls.push(video.src);
+        }
+        const sources = video.getElementsByTagName("source");
+        for (const s of sources) {
+            if (s.src && !s.src.startsWith("blob:") && !urls.includes(s.src)) {
+                urls.push(s.src);
+            }
+        }
+        return urls;
     }
 
     function getLatestVideoLoadAt(video) {
@@ -460,10 +494,12 @@
         }
 
         const isPlaySignal = eventType === "play" || (!video.paused && !st.lastPlayAt);
-        if (!video.paused || isPlaySignal) {
-            st.caption = extractNearbyVideoCaption(video) || st.caption;
+        const freshCaption = extractNearbyVideoCaption(video);
+        if (freshCaption) {
+            st.caption = freshCaption;
         }
         const loadAt = getLatestVideoLoadAt(video);
+        const sourceUrls = collectVideoSourceUrls(video);
         const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
 
         if (!st.hasNonBlack && st.attempts < 5) {
@@ -482,7 +518,7 @@
                     const ctx = thumbCanvas.getContext("2d", { willReadFrequently: true });
                     ctx.drawImage(video, 0, 0, tw, th);
 
-                    // 4x4 网格采样亮度，避免把 0.0s 纯黑渐入帧锁死为最终封面
+                    // 4x4 网格采样亮度，跳过 0.0s 纯黑渐入帧与纯白闪烁占位帧
                     let lumSum = 0;
                     const samples = 16;
                     const imgData = ctx.getImageData(0, 0, tw, th).data;
@@ -495,7 +531,7 @@
                         }
                     }
                     const avgLum = lumSum / samples;
-                    const nonBlack = avgLum >= 8 || video.currentTime >= 3;
+                    const nonBlack = (avgLum >= 8 && avgLum <= 248) || video.currentTime >= 3;
                     if (nonBlack || !st.hasReportedAny) {
                         const dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.72);
                         st.hasReportedAny = true;
@@ -507,6 +543,7 @@
                             thumb: dataUrl,
                             nonBlack,
                             currentSrc: src,
+                            sourceUrls,
                             duration: dur,
                             playing: !video.paused,
                             videoTitle: st.caption || "",
@@ -525,7 +562,8 @@
         }
 
         const now = Date.now();
-        const shouldReportMeta = (!st.hasReportedAny && Boolean(st.poster || dur > 0 || st.caption)) ||
+        const shouldReportMeta = eventType === "msebind" ||
+            (!st.hasReportedAny && Boolean(st.poster || dur > 0 || st.caption)) ||
             (isPlaySignal && !video.paused && now - st.lastPlayAt > 400);
 
         if (shouldReportMeta) {
@@ -537,6 +575,7 @@
                 thumb: st.poster || "",
                 nonBlack: false,
                 currentSrc: src,
+                sourceUrls,
                 duration: dur,
                 playing: !video.paused,
                 videoTitle: st.caption || "",
