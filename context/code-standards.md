@@ -35,6 +35,7 @@
 
 ## Verification
 
+- Version bump check: Increment `"version"` patch number in `manifest.json` and `manifest.firefox.json` on every extension runtime update so `chrome://extensions/` displays the new version upon reload.
 - Static defect lint: `npx eslint@10 .`
 - Manifest & required file check: `node -e "const m = require('./manifest.json'); if (!m.manifest_version || !m.version) throw new Error('Invalid manifest');"`
 - Locale key sync check: `node tools/sync-locales.js`

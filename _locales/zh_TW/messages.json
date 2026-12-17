@@ -1100,5 +1100,11 @@
   },
   "liveBadge": {
     "message": "LIVE"
+  },
+  "activeVideoBadge": {
+    "message": "PLAYING"
+  },
+  "splitAvMergedHint": {
+    "message": "Split video + audio tracks · Click Download to merge audio automatically"
   }
 }

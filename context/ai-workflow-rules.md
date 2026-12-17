@@ -16,6 +16,7 @@
 
 ## Close or hand off work
 
+- **Bump patch version on every extension code update**: Whenever shipping any functional change, UI adjustment, or bug fix to extension runtime files (`js/`, `catch-script/`, `css/`, `*.html`, `_locales/`, `manifest*.json`), increment the patch version in both `manifest.json` and `manifest.firefox.json` (e.g., `2.7.5` -> `2.7.6`) so reloading in `chrome://extensions/` visibly confirms the latest build is active.
 - Before marking any spec unit `completed`, run `npx eslint@10 .`, verify `manifest.json` validity, and run applicable `node tests/run.js` cases (adding a new regression case under `tests/cases/` when introducing new pipeline behavior).
 - Record any environment-blocked or manual browser verification steps explicitly alongside the outcome in `context/progress-tracker.md`.
 
