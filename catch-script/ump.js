@@ -39,7 +39,7 @@
     function getState(track) {
         let state = states.get(track.key);
         if (!state) {
-            state = { urls: [], timer: 0, reported: 0, seen: 0 };
+            state = { urls: [], timer: 0, titleTimer: 0, titleRetries: 0, hasTitle: false, reported: 0, seen: 0 };
             states.set(track.key, state);
         }
         return state;
@@ -50,8 +50,9 @@
         const state = states.get(track.key);
         if (state) {
             clearTimeout(state.timer);
+            clearTimeout(state.titleTimer);
             state.urls.forEach(item => URL.revokeObjectURL(item.url));
-            state.reported && window.postMessage({ action: "catCatchUmp", key: track.key, remove: true });
+            state.reported && window.postMessage({ action: "catCatchUmp", key: track.key, videoId: track.videoId, remove: true });
             states.delete(track.key);
         }
         bytes -= track.size;
@@ -85,21 +86,81 @@
     }
 
     /**
-     * 轨道的名称 画质来自播放器的格式表 取不到时用 itag
-     * @returns {String} 例如 jNQXAC9IVRw.720p.mp4 / jNQXAC9IVRw.audio.webm
+     * 从 YouTube 播放器实例 / ytInitialPlayerResponse / Watch DOM 中提取与 track.videoId 精确匹配的标题、画质、时长和封面
      */
-    function trackName(track) {
-        let label = /^audio\//.test(track.mime) ? "audio" : String(track.itag);
+    function resolveTrackMeta(track) {
+        const isAudio = /^audio\//.test(track.mime);
+        let qualityLabel = isAudio ? "audio" : String(track.itag);
+        let height = 0;
+        let bitrate = 0;
+        let videoTitle = "";
+        let duration = 0;
+        let thumbnail = "";
+
         try {
-            const response = document.querySelector(".html5-video-player")?.getPlayerResponse?.();
+            const player = document.getElementById("movie_player") || document.querySelector(".html5-video-player");
+            let response = player?.getPlayerResponse?.();
+            if (response?.videoDetails?.videoId != track.videoId) {
+                const initResp = window.ytInitialPlayerResponse;
+                response = initResp?.videoDetails?.videoId == track.videoId ? initResp : null;
+            }
             if (response?.videoDetails?.videoId == track.videoId) {
-                const lmt = String(track.format.lmt ?? "");
+                videoTitle = String(response.videoDetails.title || "").trim();
+                duration = Number(response.videoDetails.lengthSeconds) || 0;
+                const thumbList = response.videoDetails.thumbnail?.thumbnails;
+                if (Array.isArray(thumbList) && thumbList.length) {
+                    const mid = thumbList.find(t => t?.url && t.width >= 240 && t.width <= 640) || thumbList[thumbList.length - 1];
+                    if (mid?.url) { thumbnail = mid.url; }
+                }
+                const lmt = String(track.format?.lmt ?? "");
                 const formats = (response.streamingData?.adaptiveFormats ?? []).filter(item => item.itag == track.itag);
                 const format = formats.find(item => item.lastModified == lmt) ?? formats[0];
-                if (format?.qualityLabel) { label = format.qualityLabel; }
+                if (format) {
+                    if (format.qualityLabel) { qualityLabel = format.qualityLabel; }
+                    height = Number(format.height) || parseInt(qualityLabel, 10) || 0;
+                    bitrate = Number(format.bitrate || format.averageBitrate) || 0;
+                }
+            }
+            if (!videoTitle && player?.getVideoData) {
+                const vd = player.getVideoData();
+                if (vd?.video_id == track.videoId && vd?.title) {
+                    videoTitle = String(vd.title).trim();
+                }
+            }
+            if (!videoTitle && pageVideoId() == track.videoId) {
+                const flexy = document.querySelector("ytd-watch-flexy");
+                const flexyId = flexy?.getAttribute("video-id");
+                if (!flexyId || flexyId == track.videoId) {
+                    const h1Text = document.querySelector("ytd-watch-metadata h1 yt-formatted-string, #title h1 yt-formatted-string")?.textContent?.trim();
+                    if (h1Text) {
+                        videoTitle = h1Text;
+                    } else if (document.title) {
+                        const docCleaned = document.title.replace(/^\(\d+\)\s*/, "").replace(/\s*-\s*YouTube$/i, "").trim();
+                        if (docCleaned && docCleaned.toLowerCase() !== "youtube") {
+                            videoTitle = docCleaned;
+                        }
+                    }
+                }
             }
         } catch (e) { }
-        return `${track.videoId}.${label}.${track.ext}`;
+
+        if (!height && !isAudio) {
+            const parsedH = /^(\d{3,4})p/i.exec(qualityLabel);
+            if (parsedH) { height = Number(parsedH[1]) || 0; }
+        }
+        if (!thumbnail && /^[\w-]{11}$/.test(track.videoId || "")) {
+            thumbnail = `https://i.ytimg.com/vi/${track.videoId}/mqdefault.jpg`;
+        }
+
+        return {
+            name: `${track.videoId}.${qualityLabel}.${track.ext}`,
+            qualityLabel,
+            height,
+            bitrate,
+            videoTitle,
+            duration,
+            thumbnail
+        };
     }
 
     // 把轨道当前的数据做成文件 上报给扩展
@@ -108,6 +169,12 @@
         const state = getState(track);
         const now = Date.now();
         state.reported = now;
+        clearTimeout(state.titleTimer);
+        state.titleTimer = 0;
+
+        const meta = resolveTrackMeta(track);
+        state.hasTitle = Boolean(meta.videoTitle);
+
         const url = URL.createObjectURL(new Blob(track.parts(), { type: track.mime.split(";")[0] }));
         // 轨道还在增长时 每次上报都是新地址 旧地址过一段时间再释放
         while (state.urls.length > 1 && now - state.urls[0].time > URL_LIFETIME) {
@@ -118,7 +185,13 @@
             action: "catCatchUmp",
             key: track.key,
             url: url,
-            name: trackName(track),
+            name: meta.name,
+            qualityLabel: meta.qualityLabel,
+            height: meta.height,
+            bitrate: meta.bitrate,
+            videoTitle: meta.videoTitle,
+            duration: meta.duration,
+            thumbnail: meta.thumbnail,
             ext: track.ext,
             mime: track.mime,
             size: track.size,
@@ -128,7 +201,29 @@
             total: track.total,
             complete: track.complete
         });
+
+        // SPA 切集初期 UMP 首包可能早于播放器元数据就绪，若尚未拿到视频标题则延迟补采
+        if (!state.hasTitle && state.titleRetries < 5) {
+            state.titleRetries++;
+            state.titleTimer = setTimeout(function () {
+                state.titleTimer = 0;
+                if (!state.hasTitle && tracks.map.get(track.key) === track) {
+                    report(track);
+                }
+            }, 700 * state.titleRetries);
+        }
     }
+
+    function refreshTracksMissingTitle() {
+        for (const track of tracks.list()) {
+            const st = states.get(track.key);
+            if (st && st.reported && !st.hasTitle) {
+                schedule(track);
+            }
+        }
+    }
+    window.addEventListener("yt-navigate-finish", refreshTracksMissingTitle);
+    window.addEventListener("yt-page-data-updated", refreshTracksMissingTitle);
     function schedule(track) {
         const state = getState(track);
         state.seen = Date.now();

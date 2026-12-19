@@ -250,6 +250,11 @@ function isCodecCapabilityProbeClip(item) {
     if (/\/(?:uuu_265|hevc[-_]?test|codec[-_]?probe|h265[-_]?probe)\.(?:mp4|webm)$/i.test(path)) {
         return sz === 0 || sz < 512 * 1024;
     }
+    // YouTube 语音搜索麦克风提示音效 (failure.mp3 / no_input.mp3 / open.mp3 / success.mp3 ~6KB)
+    if (/\/s\/search\/audio\/[\w-]+\.(?:mp3|ogg|wav)$/i.test(path) ||
+        (/\/(?:failure|no_input|open|success)\.(?:mp3|ogg|wav)$/i.test(path) && sz > 0 && sz <= 32 * 1024)) {
+        return true;
+    }
     return false;
 }
 

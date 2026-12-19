@@ -364,9 +364,50 @@ async function startOffscreenDownloadJob(payload) {
     }
 
     let resolvedItems = items.map(it => findCachedItem(tabId, it.requestId, it.url) || it);
+    let forceMergeTask = false;
+    let forceOnlyAudio = Boolean(payload.onlyAudio || G.M3u8OnlyAudio);
 
-    // 单条音视频分离视频流（如 /media-video-avc1/ 已自动折叠独立音轨 splitAv，或缓存中存在同组音轨）一键下载时自动扩展为双轨无损混流
-    if (resolvedItems.length === 1) {
+    // 1. YouTube UMP 聚合卡片：按用户选中的清晰度 (id) 实时解析最新 blob: 地址，自动配对最佳音轨无损混流
+    if (resolvedItems.length === 1 && primaryCached.hlsInfo?.isUmpGroup && Array.isArray(primaryCached.hlsInfo.variants) && primaryCached.hlsInfo.variants.length > 0) {
+        const variants = primaryCached.hlsInfo.variants;
+        const wantedId = payload.preferredVariantId || primaryCached.hlsInfo.selectedVariantId;
+        const picked = (wantedId && variants.find(v => v.id === wantedId)) ||
+            (payload.preferredVariantUrl && variants.find(v => v.url === payload.preferredVariantUrl)) ||
+            variants[0];
+        forceMergeTask = true;
+        if (picked.isAudioOnly) {
+            forceOnlyAudio = true;
+            resolvedItems = [
+                {
+                    requestId: primaryReqId,
+                    url: picked.url,
+                    type: picked.mime || "audio/webm"
+                }
+            ];
+        } else if (picked.audioUrl) {
+            resolvedItems = [
+                {
+                    requestId: primaryReqId,
+                    url: picked.url,
+                    type: picked.mime || "video/mp4"
+                },
+                {
+                    requestId: `${primaryReqId}_audio`,
+                    url: picked.audioUrl,
+                    type: picked.audioMime || "audio/webm"
+                }
+            ];
+        } else {
+            resolvedItems = [
+                {
+                    requestId: primaryReqId,
+                    url: picked.url,
+                    type: picked.mime || "video/mp4"
+                }
+            ];
+        }
+    } else if (resolvedItems.length === 1) {
+        // 2. 单条音视频分离视频流（如 /media-video-avc1/ 已自动折叠独立音轨 splitAv，或缓存中存在同组音轨）一键下载时自动扩展为双轨无损混流
         if (primaryCached.splitAv?.audioUrl) {
             resolvedItems = [
                 primaryCached,
@@ -437,7 +478,7 @@ async function startOffscreenDownloadJob(payload) {
 
     const task = {
         taskId,
-        type: resolvedItems.length > 1 ? "merge" : "m3u8",
+        type: (resolvedItems.length > 1 || forceMergeTask) ? "merge" : "m3u8",
         tabId,
         frameId: primaryCached.frameId ?? 0,
         requestId: primaryReqId,
@@ -485,7 +526,7 @@ async function startOffscreenDownloadJob(payload) {
                 taskId,
                 type: "merge",
                 canFlipHeaderMode,
-                onlyAudio: Boolean(payload.onlyAudio || G.M3u8OnlyAudio),
+                onlyAudio: forceOnlyAudio,
                 items: resolvedItems.map(it => ({
                     url: it.url,
                     mime: it.ump?.mime || it.type || "",

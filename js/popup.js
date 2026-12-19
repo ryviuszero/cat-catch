@@ -133,7 +133,7 @@ function AddMedia(data, currentTab = true) {
                 <img src="img/parsing.png" class="icon parsing ${data.parsing ? "" : "hide"}" id="parsing" data-type="${data.parsing}" title="${i18n.parser}"/>
                 <img src="img/play.png" class="icon play ${data.isPlay ? "" : "hide"}" id="play" title="${i18n.preview}"/>
                 <img src="img/download.svg" class="icon download" id="download" title="${i18n.download}"/>
-                <img src="img/send2ffmpeg.svg" class="icon send2ffmpeg ${data.ump ? "" : "hide"}" id="umpMerge" title="${i18n.onlineMerge}"/>
+                <img src="img/send2ffmpeg.svg" class="icon send2ffmpeg ${data.ump && !data.ump.isGrouped ? "" : "hide"}" id="umpMerge" title="${i18n.onlineMerge}"/>
                 <img src="img/aria2.png" class="icon aria2 ${G.enableAria2Rpc ? "" : "hide"}"" id="aria2" title="Aria2"/>
                 <img src="img/invoke.svg" class="icon invoke ${G.invoke ? "" : "hide"}"" id="invoke" title="${i18n.invoke}"/>
                 <img src="img/send.svg" class="icon send ${G.send2localManual || G.send2local ? "" : "hide"}"" id="send2local" title="${i18n.send2local}"/>
@@ -299,18 +299,40 @@ function AddMedia(data, currentTab = true) {
     event.stopPropagation();
   }).on("change", function (event) {
     event.stopPropagation();
-    const chosenUrl = this.value;
-    data._selectedVariantUrl = chosenUrl;
+    data._userPickedVariant = true;
+    const chosenVal = this.value;
     const variants = data.hlsInfo?.variants || [];
-    const hit = variants.find(v => v.url === chosenUrl);
+    const hit = variants.find(v => (v.id || v.url) === chosenVal);
     if (hit) {
+      data._selectedVariantId = hit.id || null;
+      data._selectedVariantUrl = hit.url;
       data._selectedAudioUrl = hit.audioUrl || null;
-      const dur = data.hlsInfo?.duration || data.duration || 0;
-      if (hit.bandwidth > 0 && dur > 0) {
-        const estBytes = Math.round((hit.bandwidth / 8) * dur);
-        data._size = estBytes;
-        data.html.find(".size").text(byteToSize(estBytes)).removeClass("hide");
+      data._selectedOnlyAudio = Boolean(hit.isAudioOnly);
+      if (data.hlsInfo?.isUmpGroup) {
+        data.ext = hit.isAudioOnly ? "m4a" : "mp4";
+        if (data._rawNameEmpty || data.ump?.isGrouped) {
+          data.name = data.title + "." + data.ext;
+          let trimName = data.name;
+          if (trimName && trimName.length >= 50 && !_tabId) {
+            trimName = trimName.substr(0, 20) + "..." + trimName.substr(-30);
+          }
+          data.html.find(".name").text(trimName).attr("title", data.name);
+        }
+        data._size = hit.sizeBytes || data._size;
+        data.ump.received = hit.received ?? data.ump.received;
+        data.ump.total = hit.total ?? data.ump.total;
+        data.ump.complete = Boolean(hit.complete);
+        umpRefresh(data);
+      } else {
+        const dur = data.hlsInfo?.duration || data.duration || 0;
+        if (hit.bandwidth > 0 && dur > 0) {
+          const estBytes = Math.round((hit.bandwidth / 8) * dur);
+          data._size = estBytes;
+          data.html.find(".size").text(byteToSize(estBytes)).removeClass("hide");
+        }
       }
+    } else {
+      data._selectedVariantUrl = chosenVal;
     }
   });
   syncMediaCardMetadata(data);
@@ -383,7 +405,7 @@ function AddMedia(data, currentTab = true) {
       }
       Tips(i18n.blobM3u8DLError, 1500);
     }
-    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl)) {
+    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl) || Boolean(data.ump?.isGrouped)) {
       if (!G.isFirefox) {
         if (data._offscreenTaskId) {
           chrome.runtime.sendMessage({
@@ -667,7 +689,7 @@ $('#DownFile').click(function () {
       chrome.tabs.create({ url: url });
       continue;
     }
-    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl)) {
+    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl) || Boolean(data.ump?.isGrouped)) {
       if (!G.isFirefox) {
         startPopupOffscreenDownload(data, true);
         continue;
@@ -1110,6 +1132,12 @@ const interval = setInterval(async function () {
         const data = list.get(Message.data.requestId);
         if (!data) { continue; }
         data.url = Message.data.url;
+        if (!data._userPickedVariant && Message.data.ext && data.ext !== Message.data.ext) {
+          data.ext = Message.data.ext;
+          if (data._rawNameEmpty || data.ump?.isGrouped) {
+            data.name = data.title + "." + data.ext;
+          }
+        }
         if (Message.data.ump) { data.ump = Message.data.ump; }
         if (Message.data.size) { data._size = Message.data.size; }
         if (Message.data.hlsInfo) { data.hlsInfo = Message.data.hlsInfo; }
@@ -1121,7 +1149,8 @@ const interval = setInterval(async function () {
           data.videoTitle = Message.data.videoTitle;
           data._title = Message.data.videoTitle;
           data.title = stringModify(data._title);
-          if (data._rawNameEmpty) {
+          if (data._rawNameEmpty || data.ump?.isGrouped) {
+            data._rawNameEmpty = true;
             data.name = data.title + "." + data.ext;
           }
         }
@@ -1236,7 +1265,7 @@ function syncMediaCardMetadata(data) {
     $thumb.addClass("hide");
   }
 
-  if (data._rawNameEmpty && data.videoTitle) {
+  if (data._rawNameEmpty || data.ump?.isGrouped) {
     let trimName = data.name;
     if (trimName && trimName.length >= 50 && !_tabId) {
       trimName = trimName.substr(0, 20) + "..." + trimName.substr(-30);
@@ -1254,19 +1283,42 @@ function syncMediaCardMetadata(data) {
   const $select = data.html.find(".quality-select");
   const variants = data.hlsInfo?.isMaster && Array.isArray(data.hlsInfo.variants) ? data.hlsInfo.variants : [];
   if (variants.length > 0) {
-    const sig = variants.map(v => v.url).join("|");
+    const sig = variants.map(v => v.id || v.url).join("|");
     if ($select.data("sig") !== sig) {
       $select.data("sig", sig);
       $select.empty();
       for (const v of variants) {
-        const $opt = $("<option></option>").val(v.url).text(v.label);
+        const $opt = $("<option></option>").val(v.id || v.url).text(v.label);
         $select.append($opt);
       }
-      const initialUrl = data._selectedVariantUrl || data.hlsInfo.selectedVariantUrl || variants[0].url;
-      $select.val(initialUrl);
-      data._selectedVariantUrl = $select.val() || variants[0].url;
-      const picked = variants.find(v => v.url === data._selectedVariantUrl) || variants[0];
-      data._selectedAudioUrl = picked.audioUrl || null;
+      const initialVal = (data._userPickedVariant && (data._selectedVariantId || data._selectedVariantUrl)) ||
+        data.hlsInfo.selectedVariantId ||
+        data.hlsInfo.selectedVariantUrl ||
+        (variants[0].id || variants[0].url);
+      $select.val(initialVal);
+      if (!$select.val()) {
+        $select.val(variants[0].id || variants[0].url);
+      }
+    } else {
+      // UMP 缓冲进度更新时原地刷新各画质选项文本（如 1080p · 45% -> 1080p），不重置用户当前选中的下拉项
+      const opts = $select[0].options;
+      for (let i = 0; i < variants.length && i < opts.length; i++) {
+        if (opts[i].textContent !== variants[i].label) {
+          opts[i].textContent = variants[i].label;
+        }
+      }
+    }
+    const curVal = $select.val() || (variants[0].id || variants[0].url);
+    const picked = variants.find(v => (v.id || v.url) === curVal) || variants[0];
+    data._selectedVariantId = picked.id || null;
+    data._selectedVariantUrl = picked.url;
+    data._selectedAudioUrl = picked.audioUrl || null;
+    data._selectedOnlyAudio = Boolean(picked.isAudioOnly);
+    if (data.hlsInfo?.isUmpGroup && data.ump) {
+      data._size = picked.sizeBytes || data._size;
+      data.ump.received = picked.received ?? data.ump.received;
+      data.ump.total = picked.total ?? data.ump.total;
+      data.ump.complete = Boolean(picked.complete);
     }
     $select.removeClass("hide");
   } else {
@@ -1325,7 +1377,7 @@ function reconcileShortClipsDrawer() {
   const items = Array.from(tabMap.values());
   const hasPrimary = items.some(d => {
     const dur = Number(d.hlsInfo?.duration || d.duration) || 0;
-    if (d.hlsInfo?.isMaster || d.hlsInfo?.isLive || dur >= 20) { return true; }
+    if (d.hlsInfo?.isMaster || d.hlsInfo?.isLive || Boolean(d.ump) || dur >= 20) { return true; }
     if (!d.isAuxProbeClip && (Boolean(d.splitAv?.audioUrl) || Boolean(d._isActiveVideo))) { return true; }
     if (!isM3U8(d) && !isPicture(d) && !isJSON(d) && ((Number(d._size) || 0) >= 2 * 1024 * 1024 || dur >= 20)) {
       return true;
@@ -1371,8 +1423,10 @@ function startPopupOffscreenDownload(data, batch = false) {
     tabId: data.tabId || G.tabId,
     data: trimData(data),
     filename: data.downFileName,
+    preferredVariantId: data._selectedVariantId || null,
     preferredVariantUrl: data._selectedVariantUrl || null,
     preferredAudioUrl: data._selectedAudioUrl || null,
+    onlyAudio: Boolean(data._selectedOnlyAudio),
     batch: batch
   }, function (resp) {
     if (chrome.runtime.lastError || !resp || !resp.ok) {

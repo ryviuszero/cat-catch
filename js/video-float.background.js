@@ -149,16 +149,18 @@ function videoFloatGetData(sender) {
             } : undefined,
             hlsInfo: item.hlsInfo ? {
                 isMaster: Boolean(item.hlsInfo.isMaster),
+                isUmpGroup: Boolean(item.hlsInfo.isUmpGroup),
                 isLive: Boolean(item.hlsInfo.isLive),
                 isShortClip: Boolean(item.hlsInfo.isShortClip),
                 duration: Number(item.hlsInfo.duration) || 0,
+                selectedVariantId: item.hlsInfo.selectedVariantId || null,
                 selectedVariantUrl: item.hlsInfo.selectedVariantUrl || null,
                 selectedAudioUrl: item.hlsInfo.selectedAudioUrl || null,
                 variants: Array.isArray(item.hlsInfo.variants) ? item.hlsInfo.variants : [],
                 subPlaylists: Array.isArray(item.hlsInfo.subPlaylists) ? item.hlsInfo.subPlaylists : []
             } : undefined,
             // 页面内解码得到的轨道 地址会随接收进度更新
-            capture: item.ump ? { videoId: item.ump.videoId, received: item.ump.received, total: item.ump.total, complete: item.ump.complete, mime: item.ump.mime } : undefined
+            capture: item.ump ? { videoId: item.ump.videoId, received: item.ump.received, total: item.ump.total, complete: item.ump.complete, mime: item.ump.mime, isGrouped: Boolean(item.ump.isGrouped) } : undefined
         };
     });
     return result;
@@ -291,14 +293,16 @@ function videoFloatDownload(data, tabId, batch = false) {
         }
         return videoFloatProtocol(url, tabId);
     }
-    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl)) {
+    if ((G.m3u8AutoDown && data.parsing == "m3u8") || Boolean(data.splitAv?.audioUrl) || Boolean(data.ump?.isGrouped)) {
         if (typeof canUseOffscreenRemux === "function" && canUseOffscreenRemux()) {
             startOffscreenDownloadJob({
                 tabId: tabId,
                 data: data,
                 filename: data.downFileName,
+                preferredVariantId: data._selectedVariantId || null,
                 preferredVariantUrl: data._selectedVariantUrl || null,
                 preferredAudioUrl: data._selectedAudioUrl || null,
+                onlyAudio: Boolean(data._selectedOnlyAudio),
                 batch: batch
             });
             return { ok: true, offscreen: true, message: i18n.videoFloatDownloadStarted };
@@ -372,8 +376,10 @@ function videoFloatAction(Message, sender, sendResponse) {
             return;
         // 下载
         case "download":
+            if (Message.preferredVariantId) { data._selectedVariantId = Message.preferredVariantId; }
             if (Message.preferredVariantUrl) { data._selectedVariantUrl = Message.preferredVariantUrl; }
             if (Message.preferredAudioUrl) { data._selectedAudioUrl = Message.preferredAudioUrl; }
+            if (Message.onlyAudio !== undefined) { data._selectedOnlyAudio = Boolean(Message.onlyAudio); }
             sendResponse(videoFloatDownload(data, tabId));
             return;
         // 取消正在运行的后台 Offscreen 静默混流任务

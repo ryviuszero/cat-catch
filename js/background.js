@@ -649,6 +649,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
             delete cacheData[Message.tabId];
             G.urlMap.delete(Message.tabId);
             typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(Message.tabId);
+            typeof umpClearTabGroups === "function" && umpClearTabGroups(Message.tabId);
             removeTabMediaData(Message.tabId);
             clearRedundant();
             videoFloatNotify(Message.tabId);
@@ -663,6 +664,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
             G.urlMap.delete(Number(item));
             removedTabs.push(item);
             typeof hlsTopologyClearTab === "function" && hlsTopologyClearTab(Number(item));
+            typeof umpClearTabGroups === "function" && umpClearTabGroups(Number(item));
             videoFloatNotify(Number(item));
         }
         removeTabMediaData(removedTabs);

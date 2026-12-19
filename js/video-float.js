@@ -987,15 +987,29 @@
         row.qualitySelect.addEventListener("mousedown", function (ev) { ev.stopPropagation(); });
         row.qualitySelect.addEventListener("change", function (ev) {
             ev.stopPropagation();
-            row.item._selectedVariantUrl = row.qualitySelect.value;
+            row.item._userPickedVariant = true;
+            const chosenVal = row.qualitySelect.value;
             const variants = row.item.hlsInfo?.variants || [];
-            const hit = variants.find(v => v.url === row.qualitySelect.value);
+            const hit = variants.find(v => (v.id || v.url) === chosenVal);
             if (hit) {
+                row.item._selectedVariantId = hit.id || null;
+                row.item._selectedVariantUrl = hit.url;
                 row.item._selectedAudioUrl = hit.audioUrl || null;
-                const dur = row.item.hlsInfo?.duration || row.item.duration || 0;
-                if (hit.bandwidth > 0 && dur > 0 && row.size) {
-                    row.size.textContent = byteToSize(Math.round((hit.bandwidth / 8) * dur));
+                row.item._selectedOnlyAudio = Boolean(hit.isAudioOnly);
+                if (row.item.hlsInfo?.isUmpGroup && row.item.capture) {
+                    row.item.size = hit.sizeBytes || row.item.size;
+                    row.item.capture.received = hit.received ?? row.item.capture.received;
+                    row.item.capture.total = hit.total ?? row.item.capture.total;
+                    row.item.capture.complete = Boolean(hit.complete);
+                    if (row.size) { row.size.textContent = sizeText(row.item); }
+                } else {
+                    const dur = row.item.hlsInfo?.duration || row.item.duration || 0;
+                    if (hit.bandwidth > 0 && dur > 0 && row.size) {
+                        row.size.textContent = byteToSize(Math.round((hit.bandwidth / 8) * dur));
+                    }
                 }
+            } else {
+                row.item._selectedVariantUrl = chosenVal;
             }
         });
         heading.appendChild(row.qualitySelect);
@@ -1034,12 +1048,14 @@
                 return;
             }
             action(float, "download", [row.item], {
+                preferredVariantId: row.item._selectedVariantId || undefined,
                 preferredVariantUrl: row.item._selectedVariantUrl || undefined,
-                preferredAudioUrl: row.item._selectedAudioUrl || undefined
+                preferredAudioUrl: row.item._selectedAudioUrl || undefined,
+                onlyAudio: row.item._selectedOnlyAudio ? true : undefined
             });
         });
-        // 页面内解码得到的轨道 一键和同一个视频的另一条轨道 (视频 + 音频) 在线合并
-        item.capture && add(heading, "send2ffmpeg", i18n("onlineMerge"), function () {
+        // 页面内解码得到的轨道 一键和同一个视频的另一条轨道 (视频 + 音频) 在线合并（已自动聚合并入下载按钮的卡片不再重复显示该图标）
+        item.capture && !item.capture.isGrouped && add(heading, "send2ffmpeg", i18n("onlineMerge"), function () {
             const audio = isAudio(row.item);
             const other = counterpart(row.item);
             if (!other) {
@@ -1235,21 +1251,43 @@
         if (row.qualitySelect) {
             const variants = item.hlsInfo?.isMaster && Array.isArray(item.hlsInfo.variants) ? item.hlsInfo.variants : [];
             if (variants.length > 0) {
-                const sig = variants.map(v => v.url).join("|");
+                const sig = variants.map(v => v.id || v.url).join("|");
                 if (row.qualitySelect.dataset.sig !== sig) {
                     row.qualitySelect.dataset.sig = sig;
                     row.qualitySelect.replaceChildren();
                     for (const v of variants) {
                         const opt = h("option", "", v.label);
-                        opt.value = v.url;
+                        opt.value = v.id || v.url;
                         row.qualitySelect.appendChild(opt);
                     }
-                    const initUrl = item._selectedVariantUrl || item.hlsInfo.selectedVariantUrl || variants[0].url;
-                    row.qualitySelect.value = initUrl;
+                    const initVal = (item._userPickedVariant && (item._selectedVariantId || item._selectedVariantUrl)) ||
+                        item.hlsInfo.selectedVariantId ||
+                        item.hlsInfo.selectedVariantUrl ||
+                        (variants[0].id || variants[0].url);
+                    row.qualitySelect.value = initVal;
+                    if (!row.qualitySelect.value) {
+                        row.qualitySelect.value = variants[0].id || variants[0].url;
+                    }
+                } else {
+                    const opts = row.qualitySelect.options;
+                    for (let i = 0; i < variants.length && i < opts.length; i++) {
+                        if (opts[i].textContent !== variants[i].label) {
+                            opts[i].textContent = variants[i].label;
+                        }
+                    }
                 }
-                item._selectedVariantUrl = row.qualitySelect.value || variants[0].url;
-                const picked = variants.find(v => v.url === item._selectedVariantUrl) || variants[0];
+                const curVal = row.qualitySelect.value || (variants[0].id || variants[0].url);
+                const picked = variants.find(v => (v.id || v.url) === curVal) || variants[0];
+                item._selectedVariantId = picked.id || null;
+                item._selectedVariantUrl = picked.url;
                 item._selectedAudioUrl = picked.audioUrl || null;
+                item._selectedOnlyAudio = Boolean(picked.isAudioOnly);
+                if (item.hlsInfo?.isUmpGroup && item.capture) {
+                    item.size = picked.sizeBytes || item.size;
+                    item.capture.received = picked.received ?? item.capture.received;
+                    item.capture.total = picked.total ?? item.capture.total;
+                    item.capture.complete = Boolean(picked.complete);
+                }
                 row.qualitySelect.style.display = "";
             } else {
                 row.qualitySelect.style.display = "none";
@@ -1413,7 +1451,7 @@
     function render(float) {
         const rawOwn = float.own;
         const other = float.other;
-        const hasPrimaryOwn = rawOwn.some(it => it.hlsInfo?.isMaster || it.hlsInfo?.isLive || (!it.isAuxProbeClip && (Boolean(it.splitAv?.audioUrl) || Boolean(it.isActiveVideo))) || (Number(it.duration) >= 20) || (it.parsing != "m3u8" && (it.size || 0) >= 2 * 1024 * 1024));
+        const hasPrimaryOwn = rawOwn.some(it => it.hlsInfo?.isMaster || it.hlsInfo?.isLive || Boolean(it.capture) || (!it.isAuxProbeClip && (Boolean(it.splitAv?.audioUrl) || Boolean(it.isActiveVideo))) || (Number(it.duration) >= 20) || (it.parsing != "m3u8" && (it.size || 0) >= 2 * 1024 * 1024));
         const own = [];
         const shortOwn = [];
         for (const it of rawOwn) {
